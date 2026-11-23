@@ -1,7 +1,7 @@
 bl_info = {
     "name": "UV Effects Modifier",
     "author": "Codex",
-    "version": (0, 4, 26),
+    "version": (0, 4, 39),
     "blender": (5, 3, 0),
     "location": "Object > UV Effects",
     "category": "Object",
@@ -284,8 +284,8 @@ def edit_uv_edges(mesh, name):
     return points
 
 
-def preview_uv_data(context, modifier):
-    obj = context.object
+def preview_uv_data(context, modifier, obj=None):
+    obj = obj if obj is not None else context.object
     mesh = obj.evaluated_get(context.evaluated_depsgraph_get()).data
     source = parameter(modifier, "Source UV").value
     target = parameter(modifier, "Output UV").value
@@ -324,6 +324,11 @@ def draw_uv_preview():
     if not context.window_manager.uv_effects_preview:
         return
     modifier = active_effect(context)
+    preview_obj = None
+    if context.mode == "OBJECT" and modifier:
+        preview_obj = slash_preview_for(context.object)
+        if preview_obj:
+            modifier = preview_obj.modifiers.get(modifier.name) or modifier
     region = context.region
     if not region or (context.mode != "EDIT_MESH" and (context.mode != "OBJECT" or not modifier)):
         return
@@ -342,7 +347,7 @@ def draw_uv_preview():
             edit_mesh, target, context.tool_settings.mesh_select_mode
         )
     else:
-        mesh, source, target = preview_uv_data(context, modifier)
+        mesh, source, target = preview_uv_data(context, modifier, preview_obj)
         if not mesh:
             return
         after = uv_edges(mesh, target)
@@ -821,6 +826,10 @@ class OBJECT_OT_uv_effects_texture(bpy.types.Operator):
         if tree.users > 1:
             tree = tree.copy()
             modifier.node_group = tree
+            preview_obj = slash_preview_for(context.object)
+            preview_modifier = preview_obj.modifiers.get(modifier.name) if preview_obj else None
+            if preview_modifier:
+                preview_modifier.node_group = tree
         preview = tree.nodes.get("UV Effects Texture Preview")
         if self.mode == "OFF" and not preview:
             return {"FINISHED"}
@@ -1012,6 +1021,23 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
         layout.operator(OBJECT_OT_uv_effects_reset.bl_idname, text="重置曲线与强度")
 
 
+def draw_uvfx_mesh_stats(layout, vertices, polygons, triangles):
+    stats = layout.box()
+    row = stats.row(align=True)
+    row.label(text=f"顶点 {vertices:,}")
+    row.label(text=f"面 {polygons:,}")
+    row.label(text=f"Unity 三角面 {triangles:,}")
+    stats.label(text="基础网格三角化，不含导出修改器", icon="INFO")
+
+
+def strip_mesh_counts(segments, rows, closed=False, center=False):
+    columns = segments if closed else segments + 1
+    vertices = columns * rows + 1 if center else columns * (rows + 1)
+    polygons = segments * rows
+    triangles = polygons * 2 - (segments if center else 0)
+    return vertices, polygons, triangles
+
+
 class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
     bl_idname = "object.uvfx_mesh"
     bl_label = "特效网格"
@@ -1050,11 +1076,11 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
             if not values:
                 self.report({"WARNING"}, "请先选中插件生成的环片或条带")
                 return {"CANCELLED"}
-            for field in ("shape", "length", "width", "arc", "segments", "rows"):
-                if field == "length":
-                    self["length_value"] = values[field]
-                else:
-                    setattr(self, field, values[field])
+            self.shape = values["shape"]
+            self.inner_radius = 0.0
+            self.length = values["length"]
+            for field in ("width", "arc", "segments", "rows"):
+                setattr(self, field, values[field])
             self.inner_radius = values.get("inner_radius", self.length - self.width)
             self._preview_object = obj
             self._original_mesh = obj.data
@@ -1062,27 +1088,42 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
 
     def restore_preview(self):
         obj = getattr(self, "_preview_object", None)
-        if obj is not None and obj.data != self._original_mesh:
-            temporary = obj.data
-            obj.data = self._original_mesh
-            if not temporary.users:
-                bpy.data.meshes.remove(temporary)
+        original = getattr(self, "_original_mesh", None)
+        temporary = getattr(self, "_temporary_mesh", None)
+        if obj is None or original is None:
+            return None
+        try:
+            if temporary is not None and obj.data == temporary:
+                obj.data = original
+            elif obj.data != original:
+                return None
+        except ReferenceError:
+            return None
+        if temporary is not None and not temporary.users:
+            bpy.data.meshes.remove(temporary)
+        self._temporary_mesh = None
+        return obj
+
+    def end_preview(self):
+        obj = self.restore_preview()
+        self._preview_object = self._original_mesh = self._temporary_mesh = None
+        return obj
 
     def check(self, context):
-        obj = getattr(self, "_preview_object", None)
+        obj = self.restore_preview()
         if obj is None:
             return True
-        self.restore_preview()
         mesh = self.build_mesh(context, obj)
         for material in self._original_mesh.materials:
             mesh.materials.append(material)
         obj.data = mesh
+        self._temporary_mesh = mesh
         if context.area:
             context.area.tag_redraw()
         return True
 
     def cancel(self, context):
-        self.restore_preview()
+        self.end_preview()
 
     def draw(self, context):
         self.layout.prop(self, "shape", expand=True)
@@ -1093,6 +1134,10 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
         row = self.layout.row(align=True)
         row.prop(self, "segments")
         row.prop(self, "rows")
+        ring = self.shape == "RING"
+        closed = ring and abs(self.arc - math.tau) < 1e-5
+        counts = strip_mesh_counts(self.segments, self.rows, closed, ring and self.inner_radius == 0.0)
+        draw_uvfx_mesh_stats(self.layout, *counts)
 
     def build_mesh(self, context, obj):
         ring = self.shape == "RING"
@@ -1144,10 +1189,14 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
         return mesh
 
     def execute(self, context):
-        self.restore_preview()
+        had_preview = getattr(self, "_preview_object", None) is not None
+        preview_obj = self.end_preview()
+        if had_preview and preview_obj is None:
+            self.report({"WARNING"}, "预览对象已变化，请重新打开重设尺寸")
+            return {"CANCELLED"}
         if context.mode != "OBJECT":
             return {"CANCELLED"}
-        obj = context.object if self.edit_existing else None
+        obj = (preview_obj or context.object) if self.edit_existing else None
         if self.edit_existing and (not obj or not obj.get("uvfx_mesh")):
             return {"CANCELLED"}
         previous = obj.data if obj else None
@@ -1217,6 +1266,635 @@ def draw_uv_seams():
     batch.draw(shader)
 
 
+_SLASH_FIELDS = ("style", "radius", "arc", "length", "rise", "segments", "rows",
+                 "head_width", "middle_width", "tail_width", "thickness", "jaggedness", "seed",
+                 "detail_seed", "main_bends", "lock_main", "height", "base_radius", "waist_radius",
+                 "top_radius", "turns", "funnel_twist", "ribbon_width", "ribbon_tilt", "ribbon_cross")
+
+
+def lightning_points(settings):
+    import random
+
+    main = random.Random(settings.seed)
+    detail = random.Random(settings.detail_seed)
+    count = min(settings.main_bends, settings.segments - 1)
+    gaps = [main.expovariate(1.0) for _ in range(count + 1)]
+    total = sum(gaps)
+    minimum_gap = 0.45 / len(gaps)
+    free_span = 1.0 - minimum_gap * len(gaps)
+    direction = main.choice((-1, 1))
+    anchors = [(0.0, 0.0)]
+    for index, gap in enumerate(gaps[:-1]):
+        position = anchors[-1][0] + minimum_gap + free_span * gap / total
+        magnitude = main.uniform(0.55, 1.0)
+        anchors.append((position, magnitude * direction))
+        direction = -direction
+    anchors.append((1.0, 0.0))
+
+    spans = [end[0] - start[0] for start, end in zip(anchors, anchors[1:])]
+    divisions = [1] * len(spans)
+    for _ in range(settings.segments - len(spans)):
+        widest = max(range(len(spans)), key=lambda index: spans[index] / divisions[index])
+        divisions[widest] += 1
+
+    points = [anchors[0]]
+    for (start, end), span, steps in zip(zip(anchors, anchors[1:]), spans, divisions):
+        for step in range(1, steps):
+            fraction = (step + detail.uniform(-0.32, 0.32)) / steps
+            height = start[1] + (end[1] - start[1]) * fraction
+            height += detail.uniform(-0.25, 0.25) * math.sin(math.pi * fraction)
+            points.append((start[0] + span * fraction, max(-1.0, min(1.0, height))))
+        points.append(end)
+    return [((position - 0.5) * settings.length, height * settings.jaggedness)
+            for position, height in points]
+
+
+def slash_stations(settings):
+    from mathutils import Vector
+
+    if settings.style == "LIGHTNING":
+        points = [Vector(point) for point in lightning_points(settings)]
+        distances = [0.0]
+        for start, end in zip(points, points[1:]):
+            distances.append(distances[-1] + (end - start).length)
+        for point, distance in zip(points, distances):
+            yield point, Vector((0, 1)), distance / distances[-1]
+        return
+
+    if settings.style == "ARC":
+        for index in range(settings.segments + 1):
+            progress = index / settings.segments
+            angle = settings.arc * (progress - 0.5)
+            radial = Vector((math.cos(angle), math.sin(angle)))
+            yield radial * settings.radius, -radial, progress
+        return
+
+    half_length = settings.length / 2
+    half_rise = settings.rise / 2
+    if settings.style == "ELBOW":
+        points = [(-half_length, -half_rise), (half_length, -half_rise), (half_length, half_rise)]
+    else:
+        points = [(-half_length, -half_rise), (0, -half_rise), (0, half_rise), (half_length, half_rise)]
+    points = [Vector(point) for point in points]
+    directions = [end - start for start, end in zip(points, points[1:])]
+    lengths = [direction.length for direction in directions]
+    normals = [Vector((-direction.y, direction.x)).normalized() for direction in directions]
+    total = sum(lengths)
+    divisions = [1] * len(lengths)
+    for _ in range(settings.segments - len(lengths)):
+        longest = max(range(len(lengths)), key=lambda index: lengths[index] / divisions[index])
+        divisions[longest] += 1
+    corners = [normals[0]]
+    for first, second in zip(normals, normals[1:]):
+        corners.append((first + second) / (1 + first.dot(second)))
+    corners.append(normals[-1])
+    distance = 0.0
+    for index, count in enumerate(divisions):
+        for step in range(count):
+            fraction = step / count
+            side = corners[index] if not step else normals[index]
+            yield points[index] + directions[index] * fraction, side, (distance + lengths[index] * fraction) / total
+        distance += lengths[index]
+    yield points[-1], corners[-1], 1.0
+
+
+_TORNADO_STYLES = {"FUNNEL", "HELIX"}
+_GRID_STYLE_LABELS = {"LIGHTNING": "闪电", "FUNNEL": "龙卷", "HELIX": "龙卷"}
+_GRID_STYLE_NAMES = {"LIGHTNING": "UVFX Lightning", "FUNNEL": "UVFX Funnel", "HELIX": "UVFX Helix"}
+
+
+def tornado_geometry(settings):
+    funnel = settings.style == "FUNNEL"
+    along_count = settings.rows if funnel else max(settings.segments, math.ceil(settings.turns * 4))
+    across_count = settings.segments if funnel else settings.rows
+    stride = across_count if funnel else across_count + 1
+    tilts = (0.0,) if funnel else (settings.ribbon_tilt,)
+    if not funnel and settings.ribbon_cross:
+        tilts += (settings.ribbon_tilt + math.pi / 2,)
+    vertices, faces, coords = [], [], []
+    for tilt in tilts:
+        vertex_start = len(vertices)
+        for along in range(along_count + 1):
+            progress = along / along_count
+            if progress <= 0.5:
+                radius = settings.base_radius + (settings.waist_radius - settings.base_radius) * (progress * 2)
+            else:
+                radius = settings.waist_radius + (settings.top_radius - settings.waist_radius) * (progress * 2 - 1)
+            for across in range(stride):
+                fraction = across / across_count
+                angle = math.tau * (fraction + settings.funnel_twist * progress) if funnel else math.tau * settings.turns * progress
+                height = progress * settings.height
+                radial = radius
+                if not funnel:
+                    offset = (fraction - 0.5) * settings.ribbon_width
+                    radial += offset * math.sin(tilt)
+                    height += offset * math.cos(tilt)
+                vertices.append((radial * math.cos(angle), radial * math.sin(angle), height))
+        for along in range(along_count):
+            for across in range(across_count):
+                following = (across + 1) % stride if funnel else across + 1
+                first = vertex_start + along * stride
+                second = first + stride
+                faces.append((first + across, first + following, second + following, second + across) if funnel
+                             else (first + across, second + across, second + following, first + following))
+                progress_start, progress_end = along / along_count, (along + 1) / along_count
+                across_start, across_end = across / across_count, (across + 1) / across_count
+                if funnel:
+                    coords.extend(((across_start, progress_start), (across_end, progress_start),
+                                   (across_end, progress_end), (across_start, progress_end)))
+                else:
+                    coords.extend(((progress_start, across_start), (progress_end, across_start),
+                                   (progress_end, across_end), (progress_start, across_end)))
+    return vertices, faces, coords
+
+
+def slash_geometry(settings):
+    if settings.style in _TORNADO_STYLES:
+        return tornado_geometry(settings)
+    vertices, faces, coords = [], [], []
+    stations = list(slash_stations(settings))
+    stride = settings.rows + 1
+    for center, side, progress in stations:
+        if progress < 0.5:
+            width = settings.head_width + (settings.middle_width - settings.head_width) * 2 * progress
+        else:
+            width = settings.middle_width + (settings.tail_width - settings.middle_width) * (2 * progress - 1)
+        for row in range(stride):
+            point = center + side * (width * (row / settings.rows - 0.5))
+            vertices.append((point.x, point.y, settings.thickness / 2))
+
+    for column in range(settings.segments):
+        for row in range(settings.rows):
+            corner = column * stride + row
+            faces.append((corner, corner + stride, corner + stride + 1, corner + 1))
+            first, second = stations[column][2], stations[column + 1][2]
+            lower, upper = row / settings.rows, (row + 1) / settings.rows
+            coords.extend(((first, lower), (second, lower), (second, upper), (first, upper)))
+
+    if settings.thickness > 0:
+        count = len(vertices)
+        vertices.extend([(x, y, -z) for x, y, z in vertices])
+        front_faces = faces.copy()
+        front_uvs = coords.copy()
+        for index, face in enumerate(front_faces):
+            faces.append(tuple(vertex + count for vertex in reversed(face)))
+            coords.extend(reversed(front_uvs[index * 4:index * 4 + 4]))
+
+        rim = [column * stride for column in range(settings.segments + 1)]
+        rim.extend(settings.segments * stride + row for row in range(1, stride))
+        rim.extend(column * stride + settings.rows for column in reversed(range(settings.segments)))
+        rim.extend(range(settings.rows - 1, 0, -1))
+        edges = list(zip(rim, rim[1:] + rim[:1]))
+        lengths = [math.dist(vertices[start], vertices[end]) for start, end in edges]
+        perimeter = sum(lengths)
+        distance = 0.0
+        for (start, end), length in zip(edges, lengths):
+            first, second = distance / perimeter, (distance + length) / perimeter
+            faces.append((end, start, start + count, end + count))
+            coords.extend(((second, 1.02), (first, 1.02), (first, 1.12), (second, 1.12)))
+            distance += length
+    return vertices, faces, coords
+
+
+def slash_mesh(settings, original=None, source="UVMap"):
+    vertices, faces, coords = slash_geometry(settings)
+    same_topology = original is not None and len(vertices) == len(original.vertices) and (
+        len(faces) == len(original.polygons) and
+        all(tuple(face.vertices) == expected for face, expected in zip(original.polygons, faces))
+    )
+    name = _GRID_STYLE_NAMES.get(settings.style, "UVFX Slash")
+    mesh = original.copy() if same_topology else bpy.data.meshes.new(name)
+    if same_topology:
+        mesh.vertices.foreach_set("co", [coordinate for vertex in vertices for coordinate in vertex])
+    else:
+        mesh.from_pydata(vertices, [], faces)
+        uv = mesh.uv_layers.new(name=source)
+        uv.uv.foreach_set("vector", [coordinate for pair in coords for coordinate in pair])
+        if original is not None:
+            for material in original.materials:
+                mesh.materials.append(material)
+    mesh.update()
+    return mesh, same_topology
+
+
+_slash_session = {}
+
+
+def slash_preview_for(obj):
+    return _slash_session.get("preview") if _slash_session.get("target") == obj else None
+
+
+def slash_preview_source(obj, mesh):
+    if obj and mesh:
+        modifier = next((item for item in obj.modifiers if is_uv_effect(item)), None)
+        if modifier:
+            name = parameter(modifier, "Source UV").value
+            if mesh.uv_layers.get(name):
+                return name
+    return OBJECT_OT_uvfx_slash.source_name(mesh)
+
+
+def update_slash_preview(settings, context):
+    if _slash_session and not bpy.app.timers.is_registered(flush_slash_preview):
+        bpy.app.timers.register(flush_slash_preview, first_interval=0.05)
+
+
+def flush_slash_preview():
+    context = bpy.context
+    if context.window_manager:
+        rebuild_slash_preview(context.window_manager.uvfx_slash_preview, context)
+    return None
+
+
+def rebuild_slash_preview(settings, context):
+    preview = _slash_session.get("preview")
+    if not preview or slash_invalid_width(settings):
+        return
+    original = _slash_session.get("target")
+    source = original.data if original else None
+    previous = preview.data
+    if settings.style == "LIGHTNING":
+        topology = (settings.segments, settings.rows, settings.thickness > 0)
+        if _slash_session.get("lightning_topology") == topology:
+            vertices, _, coords = slash_geometry(settings)
+            previous.vertices.foreach_set("co", [coordinate for vertex in vertices for coordinate in vertex])
+            if source is None or _slash_session.get("rebuild"):
+                previous.uv_layers.active.uv.foreach_set("vector", [value for uv in coords for value in uv])
+            previous.update()
+            if context.area:
+                context.area.tag_redraw()
+            return
+        _slash_session["lightning_topology"] = topology
+    else:
+        _slash_session.pop("lightning_topology", None)
+    mesh, same_topology = slash_mesh(settings, source, slash_preview_source(original, source))
+    preview.data = mesh
+    _slash_session["rebuild"] = source is not None and not same_topology
+    if not previous.users:
+        bpy.data.meshes.remove(previous)
+    if context.area:
+        context.area.tag_redraw()
+
+
+def slash_invalid_width(settings):
+    if settings.style == "HELIX":
+        return settings.ribbon_width >= settings.height / settings.turns
+    if settings.style in {"LIGHTNING", "FUNNEL"}:
+        return False
+    if settings.style == "ARC":
+        limit = 2 * settings.radius
+    else:
+        limit = min(settings.length / (2 if settings.style == "STEP" else 1), settings.rise)
+    return max(settings.head_width, settings.middle_width, settings.tail_width) >= limit
+
+
+def clear_slash_session(*args):
+    if bpy.app.timers.is_registered(flush_slash_preview):
+        bpy.app.timers.unregister(flush_slash_preview)
+    preview = _slash_session.pop("preview", None)
+    target = _slash_session.get("target")
+    layer = _slash_session.get("view_layer")
+    selected = _slash_session.get("selected")
+    _slash_session.clear()
+    if target is not None and layer is not None:
+        try:
+            target.hide_set(False, view_layer=layer)
+            target.select_set(selected, view_layer=layer)
+        except (ReferenceError, RuntimeError):
+            pass
+    if preview is not None:
+        try:
+            mesh = preview.data
+            bpy.data.objects.remove(preview, do_unlink=True)
+            if not mesh.users:
+                bpy.data.meshes.remove(mesh)
+        except ReferenceError:
+            pass
+
+
+class UVFX_PG_slash_preview(bpy.types.PropertyGroup):
+    style: bpy.props.EnumProperty(update=update_slash_preview, name="形状", items=(
+        ("ARC", "弧形", ""), ("ELBOW", "L 形", ""), ("STEP", "Z 形折线", ""),
+        ("LIGHTNING", "闪电", ""),
+        ("FUNNEL", "漏斗壳", ""), ("HELIX", "螺旋带", ""),
+    ))
+    radius: bpy.props.FloatProperty(update=update_slash_preview, name="中心线半径", default=1, min=0.001, step=1)
+    arc: bpy.props.FloatProperty(update=update_slash_preview, name="弧度", subtype="ANGLE", default=math.radians(220),
+                                 min=0.001, max=math.radians(359))
+    length: bpy.props.FloatProperty(update=update_slash_preview, name="横向长度", default=2, min=0.001, step=1)
+    rise: bpy.props.FloatProperty(update=update_slash_preview, name="纵向高度", default=1, min=0.001, step=1)
+    segments: bpy.props.IntProperty(update=update_slash_preview, name="长度分段", default=40, min=3, max=256)
+    rows: bpy.props.IntProperty(update=update_slash_preview, name="宽度分段", default=3, min=1, max=32)
+    head_width: bpy.props.FloatProperty(update=update_slash_preview, name="头", default=0.50, min=0.001, step=1)
+    middle_width: bpy.props.FloatProperty(update=update_slash_preview, name="中", default=0.32, min=0.001, step=1)
+    tail_width: bpy.props.FloatProperty(update=update_slash_preview, name="尾", default=0.025, min=0.001, step=1)
+    thickness: bpy.props.FloatProperty(update=update_slash_preview, name="厚度", default=0, min=0, step=1)
+    jaggedness: bpy.props.FloatProperty(update=update_slash_preview, name="折线振幅", default=0.18, min=0, step=1)
+    seed: bpy.props.IntProperty(update=update_slash_preview, name="主形种子", default=0, min=0)
+    detail_seed: bpy.props.IntProperty(update=update_slash_preview, name="细节种子", default=0, min=0)
+    main_bends: bpy.props.IntProperty(
+        update=update_slash_preview, name="大折角数", default=2, min=1, max=12,
+        description="主轮廓的明显转折；实际数量不超过长度分段减一",
+    )
+    lock_main: bpy.props.BoolProperty(name="锁主形")
+    height: bpy.props.FloatProperty(update=update_slash_preview, name="高度", default=2, min=0.01, step=1)
+    base_radius: bpy.props.FloatProperty(update=update_slash_preview, name="底部", default=0.12, min=0.001, step=1)
+    waist_radius: bpy.props.FloatProperty(update=update_slash_preview, name="腰部", default=0.30, min=0.001, step=1)
+    top_radius: bpy.props.FloatProperty(update=update_slash_preview, name="顶部", default=0.90, min=0.001, step=1)
+    turns: bpy.props.FloatProperty(update=update_slash_preview, name="圈数", default=1.5, min=0.125, max=16, step=1)
+    funnel_twist: bpy.props.FloatProperty(update=update_slash_preview, name="扭转圈数",
+                                         default=0, min=-4, max=4, step=1)
+    ribbon_width: bpy.props.FloatProperty(update=update_slash_preview, name="带宽", default=0.24, min=0.001, step=1)
+    ribbon_tilt: bpy.props.FloatProperty(update=update_slash_preview, name="面片倾斜", subtype="ANGLE",
+                                         min=-math.pi / 2, max=math.pi / 2,
+                                         description="0° 竖立，±90° 沿半径横铺")
+    ribbon_cross: bpy.props.BoolProperty(update=update_slash_preview, name="十字面片",
+                                        description="增加一条沿同一路径、横向与主带垂直的面片")
+    allow_rebuild: bpy.props.BoolProperty(name="允许重建并重新铺 UV", options={"SKIP_SAVE"})
+
+
+class OBJECT_OT_uvfx_slash_finish(bpy.types.Operator):
+    bl_idname = "object.uvfx_slash_finish"
+    bl_label = "结束刀光预览"
+
+    apply: bpy.props.BoolProperty(options={"SKIP_SAVE"})
+
+    def execute(self, context):
+        if not _slash_session:
+            return {"CANCELLED"}
+        if not self.apply:
+            clear_slash_session()
+            return {"FINISHED"}
+        if context.mode != "OBJECT":
+            self.report({"WARNING"}, "请切回物体模式后确认")
+            return {"CANCELLED"}
+        settings = context.window_manager.uvfx_slash_preview
+        if slash_invalid_width(settings):
+            self.report({"WARNING"}, "宽度过大：请缩窄或增大路径尺寸")
+            return {"CANCELLED"}
+        if bpy.app.timers.is_registered(flush_slash_preview):
+            bpy.app.timers.unregister(flush_slash_preview)
+            rebuild_slash_preview(settings, context)
+        if _slash_session.get("rebuild") and not settings.allow_rebuild:
+            self.report({"WARNING"}, "请勾选「允许重建并重新铺 UV」")
+            return {"CANCELLED"}
+        target = _slash_session.get("target")
+        location = tuple(_slash_session["preview"].location)
+        values = {field: getattr(settings, field) for field in _SLASH_FIELDS}
+        clear_slash_session()
+        active = context.view_layer.objects.active
+        if target:
+            context.view_layer.objects.active = target
+        result = bpy.ops.object.uvfx_slash("EXEC_DEFAULT", edit_existing=target is not None,
+                                           allow_rebuild=settings.allow_rebuild, **values)
+        if target:
+            context.view_layer.objects.active = active
+        elif "FINISHED" in result:
+            context.object.location = location
+        return result
+
+
+class OBJECT_OT_uvfx_slash(bpy.types.Operator):
+    bl_idname = "object.uvfx_slash"
+    bl_label = "刀光网格"
+    bl_options = {"UNDO"}
+
+    edit_existing: bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
+    style: bpy.props.EnumProperty(name="形状", items=(
+        ("ARC", "弧形", ""), ("ELBOW", "L 形", ""), ("STEP", "Z 形折线", ""),
+        ("LIGHTNING", "闪电", ""),
+        ("FUNNEL", "漏斗壳", ""), ("HELIX", "螺旋带", ""),
+    ))
+    radius: bpy.props.FloatProperty(name="中心线半径", default=1, min=0.001, step=1)
+    arc: bpy.props.FloatProperty(name="弧度", subtype="ANGLE", default=math.radians(220),
+                                 min=0.001, max=math.radians(359))
+    length: bpy.props.FloatProperty(name="横向长度", default=2, min=0.001, step=1)
+    rise: bpy.props.FloatProperty(name="纵向高度", default=1, min=0.001, step=1)
+    segments: bpy.props.IntProperty(name="长度分段", default=40, min=3, max=256)
+    rows: bpy.props.IntProperty(name="宽度分段", default=3, min=1, max=32)
+    head_width: bpy.props.FloatProperty(name="头", default=0.50, min=0.001, step=1)
+    middle_width: bpy.props.FloatProperty(name="中", default=0.32, min=0.001, step=1)
+    tail_width: bpy.props.FloatProperty(name="尾", default=0.025, min=0.001, step=1)
+    thickness: bpy.props.FloatProperty(name="厚度", default=0, min=0, step=1)
+    jaggedness: bpy.props.FloatProperty(name="折线振幅", default=0.18, min=0, step=1)
+    seed: bpy.props.IntProperty(name="主形种子", default=0, min=0)
+    detail_seed: bpy.props.IntProperty(name="细节种子", default=0, min=0)
+    main_bends: bpy.props.IntProperty(name="大折角数", default=2, min=1, max=12)
+    lock_main: bpy.props.BoolProperty(name="锁主形")
+    height: bpy.props.FloatProperty(name="高度", default=2, min=0.01, step=1)
+    base_radius: bpy.props.FloatProperty(name="底部", default=0.12, min=0.001, step=1)
+    waist_radius: bpy.props.FloatProperty(name="腰部", default=0.30, min=0.001, step=1)
+    top_radius: bpy.props.FloatProperty(name="顶部", default=0.90, min=0.001, step=1)
+    turns: bpy.props.FloatProperty(name="圈数", default=1.5, min=0.125, max=16, step=1)
+    funnel_twist: bpy.props.FloatProperty(name="扭转圈数", default=0, min=-4, max=4, step=1)
+    ribbon_width: bpy.props.FloatProperty(name="带宽", default=0.24, min=0.001, step=1)
+    ribbon_tilt: bpy.props.FloatProperty(name="面片倾斜", subtype="ANGLE",
+                                         min=-math.pi / 2, max=math.pi / 2,
+                                         description="0° 竖立，±90° 沿半径横铺")
+    ribbon_cross: bpy.props.BoolProperty(name="十字面片",
+                                        description="增加一条沿同一路径、横向与主带垂直的面片")
+    allow_rebuild: bpy.props.BoolProperty(name="允许重建并重新铺 UV", options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def invoke(self, context, event):
+        if _slash_session:
+            self.report({"INFO"}, "请先确认或取消当前刀光预览")
+            return {"CANCELLED"}
+        obj = context.object if self.edit_existing else None
+        values = obj.get("uvfx_slash") if obj and obj.type == "MESH" else None
+        if self.edit_existing and (not values or obj.data.shape_keys):
+            self.report({"WARNING"}, "请选择没有形态键的刀光网格")
+            return {"CANCELLED"}
+        settings = context.window_manager.uvfx_slash_preview
+        for field in _SLASH_FIELDS:
+            settings.property_unset(field)
+            if values and field in values:
+                setattr(settings, field, values[field])
+        if values and values["style"] == "FUNNEL" and "funnel_twist" not in values:
+            settings.funnel_twist = values["turns"]
+        if not values and self.style == "LIGHTNING":
+            settings.style = "LIGHTNING"
+            settings.segments = 12
+            settings.rows = 1
+            settings.head_width = 0.015
+            settings.middle_width = 0.10
+            settings.tail_width = 0.015
+        if not values and self.style in _TORNADO_STYLES:
+            settings.style = self.style
+            settings.segments = 24 if self.style == "FUNNEL" else 48
+            settings.rows = 8 if self.style == "FUNNEL" else 3
+        settings.allow_rebuild = False
+        source = obj.data if obj else None
+        mesh, same_topology = slash_mesh(settings, source, slash_preview_source(obj, source))
+        if obj:
+            preview = obj.copy()
+            preview.data = mesh
+            preview.name = f"{obj.name} Preview"
+        else:
+            preview = bpy.data.objects.new(f"{mesh.name} Preview", mesh)
+        context.collection.objects.link(preview)
+        if obj:
+            preview.matrix_world = obj.matrix_world
+        else:
+            preview.location = context.scene.cursor.location
+        preview.hide_select = True
+        preview.hide_render = True
+        preview.show_in_front = obj is None
+        preview.show_wire = obj is None
+        _slash_session.update(preview=preview, target=obj, rebuild=source is not None and not same_topology)
+        if obj and not obj.hide_get():
+            _slash_session.update(view_layer=context.view_layer, selected=obj.select_get())
+            obj.hide_set(True)
+        if context.area:
+            context.area.tag_redraw()
+        return {"FINISHED"}
+
+    @staticmethod
+    def source_name(mesh):
+        return mesh.uv_layers.active.name if mesh and mesh.uv_layers.active else "UVMap"
+
+    def execute(self, context):
+        obj = context.object if self.edit_existing else None
+        if self.edit_existing and (not obj or obj.type != "MESH" or not obj.get("uvfx_slash") or obj.data.shape_keys):
+            return {"CANCELLED"}
+        if slash_invalid_width(self):
+            self.report({"WARNING"}, "宽度过大：请缩窄或增大路径尺寸")
+            return {"CANCELLED"}
+        original = obj.data if obj else None
+        mesh, same_topology = slash_mesh(self, original, slash_preview_source(obj, original))
+        if obj and not same_topology and not self.allow_rebuild:
+            bpy.data.meshes.remove(mesh)
+            self.report({"WARNING"}, "请勾选「允许重建并重新铺 UV」")
+            return {"CANCELLED"}
+        if obj:
+            obj.data = mesh
+            if original.users == 0:
+                bpy.data.meshes.remove(original)
+            if not same_topology:
+                effect = active_effect(context)
+                if effect:
+                    parameter(effect, "Source UV").value = mesh.uv_layers.active.name
+        else:
+            obj = bpy.data.objects.new(mesh.name, mesh)
+            context.collection.objects.link(obj)
+            obj.location = context.scene.cursor.location
+            for selected in context.selected_objects:
+                selected.select_set(False)
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+            add_modifier(obj, mesh.uv_layers.active.name, "UV_Effects", "V")
+        obj["uvfx_slash"] = {field: getattr(self, field) for field in _SLASH_FIELDS}
+        return {"FINISHED"}
+
+
+class OBJECT_OT_uvfx_lightning_next(bpy.types.Operator):
+    bl_idname = "object.uvfx_lightning_next"
+    bl_label = "换一个闪电"
+
+    def execute(self, context):
+        settings = context.window_manager.uvfx_slash_preview
+        if not _slash_session or settings.style != "LIGHTNING":
+            return {"CANCELLED"}
+        field = "detail_seed" if settings.lock_main else "seed"
+        setattr(settings, field, (getattr(settings, field) + 1) % 2147483648)
+        return {"FINISHED"}
+
+
+def effect_mesh_counts(settings):
+    if settings.style == "FUNNEL":
+        return strip_mesh_counts(settings.segments, settings.rows, closed=True)
+    if settings.style == "HELIX":
+        segments = max(settings.segments, math.ceil(settings.turns * 4))
+        counts = strip_mesh_counts(segments, settings.rows)
+        return tuple(count * 2 for count in counts) if settings.ribbon_cross else counts
+    vertices, polygons, triangles = strip_mesh_counts(settings.segments, settings.rows)
+    if settings.thickness > 0:
+        wall_faces = 2 * (settings.segments + settings.rows)
+        return 2 * vertices, 2 * polygons + wall_faces, 2 * triangles + 2 * wall_faces
+    return vertices, polygons, triangles
+
+
+def draw_slash_settings(layout, settings):
+    lightning = settings.style == "LIGHTNING"
+    tornado = settings.style in _TORNADO_STYLES
+    label = _GRID_STYLE_LABELS.get(settings.style, "刀光")
+    layout.label(text=("重调" if _slash_session.get("target") else "新建") + label, icon="MESH_DATA")
+    if tornado:
+        row = layout.row(align=True)
+        row.prop_enum(settings, "style", "FUNNEL")
+        row.prop_enum(settings, "style", "HELIX")
+        row = layout.row(align=True)
+        row.prop(settings, "height")
+        row.prop(settings, "funnel_twist" if settings.style == "FUNNEL" else "turns")
+        if settings.style == "HELIX":
+            row.prop(settings, "ribbon_width")
+            ribbons = layout.row(align=True)
+            ribbons.prop(settings, "ribbon_tilt")
+            ribbons.prop(settings, "ribbon_cross")
+        profile = layout.box()
+        profile.label(text="半径轮廓")
+        row = profile.row(align=True)
+        for field in ("base_radius", "waist_radius", "top_radius"):
+            row.prop(settings, field)
+        row = layout.row(align=True)
+        row.prop(settings, "segments", text="周向分段" if settings.style == "FUNNEL" else "路径分段")
+        row.prop(settings, "rows", text="高度分段" if settings.style == "FUNNEL" else "宽度分段")
+        layout.label(text="U：绕圈 · V：底 → 顶" if settings.style == "FUNNEL" else "U：沿螺旋上升 · V：横跨带宽")
+    elif not lightning:
+        row = layout.row(align=True)
+        for style in ("ARC", "ELBOW", "STEP"):
+            row.prop_enum(settings, "style", style)
+    if not tornado:
+        row = layout.row(align=True)
+        dimensions = ("length", "jaggedness") if lightning else (
+            ("radius", "arc") if settings.style == "ARC" else ("length", "rise")
+        )
+        for field in dimensions:
+            row.prop(settings, field)
+        if lightning:
+            variation = layout.box()
+            row = variation.row(align=True)
+            bends = row.row(align=True)
+            bends.enabled = not settings.lock_main
+            bends.prop(settings, "main_bends")
+            row.prop(settings, "lock_main")
+            row.operator(OBJECT_OT_uvfx_lightning_next.bl_idname, text="换一个")
+            row = variation.row(align=True)
+            main_seed = row.row(align=True)
+            main_seed.enabled = not settings.lock_main
+            main_seed.prop(settings, "seed")
+            row.prop(settings, "detail_seed")
+            if settings.main_bends >= settings.segments:
+                variation.label(text=f"当前最多 {settings.segments - 1} 个大折角；可增加长度分段", icon="INFO")
+            elif settings.segments == settings.main_bends + 1:
+                variation.label(text="增加长度分段才能看到更多细节", icon="INFO")
+        row = layout.row(align=True)
+        row.prop(settings, "segments")
+        row.prop(settings, "rows")
+        profile = layout.box()
+        profile.label(text="宽度轮廓 · 从头到尾")
+        row = profile.row(align=True)
+        for field in ("head_width", "middle_width", "tail_width"):
+            row.prop(settings, field)
+        layout.prop(settings, "thickness")
+    if slash_invalid_width(settings):
+        message = "带宽需小于每圈升高量（高度 ÷ 圈数）" if tornado else "宽度过大：请缩窄或增大路径尺寸"
+        layout.label(text=message, icon="ERROR")
+    else:
+        draw_uvfx_mesh_stats(layout, *effect_mesh_counts(settings))
+    if _slash_session.get("rebuild"):
+        layout.label(text="拓扑变化会重新铺 UV，且不转移顶点色", icon="ERROR")
+        layout.prop(settings, "allow_rebuild")
+    if not tornado:
+        layout.label(text="U：头 → 尾 · V：横跨网格")
+    buttons = layout.row(align=True)
+    buttons.operator(OBJECT_OT_uvfx_slash_finish.bl_idname, text="确认", icon="CHECKMARK").apply = True
+    buttons.operator(OBJECT_OT_uvfx_slash_finish.bl_idname, text="取消", icon="X").apply = False
+
+
 class VIEW3D_PT_uvfx_mesh(bpy.types.Panel):
     bl_label = "特效网格"
     bl_space_type = "VIEW_3D"
@@ -1227,6 +1905,10 @@ class VIEW3D_PT_uvfx_mesh(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        settings = context.window_manager.uvfx_slash_preview
+        if _slash_session:
+            draw_slash_settings(layout.box(), settings)
+            return
         row = layout.row(align=True)
         row.enabled = context.mode == "OBJECT"
         for shape, label in (("RING", "新建环片"), ("STRIP", "新建条带")):
@@ -1235,6 +1917,18 @@ class VIEW3D_PT_uvfx_mesh(bpy.types.Panel):
             create.edit_existing = False
         if context.object and context.object.get("uvfx_mesh"):
             layout.operator(OBJECT_OT_uvfx_mesh.bl_idname, text="重设尺寸与分段").edit_existing = True
+        slash = layout.row(align=True)
+        slash.operator_context = "INVOKE_DEFAULT"
+        slash.operator(OBJECT_OT_uvfx_slash.bl_idname, text="新建刀光", icon="ADD").edit_existing = False
+        lightning = slash.operator(OBJECT_OT_uvfx_slash.bl_idname, text="新建闪电", icon="ADD")
+        lightning.edit_existing = False
+        lightning.style = "LIGHTNING"
+        tornado = slash.operator(OBJECT_OT_uvfx_slash.bl_idname, text="新建龙卷", icon="ADD")
+        tornado.edit_existing = False
+        tornado.style = "FUNNEL"
+        if context.object and context.object.get("uvfx_slash"):
+            label = "重调" + _GRID_STYLE_LABELS.get(context.object["uvfx_slash"]["style"], "刀光")
+            slash.operator(OBJECT_OT_uvfx_slash.bl_idname, text=label).edit_existing = True
 
 
 
@@ -1794,8 +2488,9 @@ class VIEW3D_PT_uvfx_face_uv(bpy.types.Panel):
         row.operator(OBJECT_OT_uvfx_restore_face_uv.bl_idname)
 
 
-CLASSES = (OBJECT_OT_uv_effects_add, OBJECT_OT_uv_effects_demo, OBJECT_OT_uv_effects_reset,
-           OBJECT_OT_uv_effects_texture, OBJECT_OT_uv_effects_rotate, OBJECT_OT_uvfx_mesh,
+CLASSES = (UVFX_PG_slash_preview, OBJECT_OT_uvfx_slash_finish, OBJECT_OT_uvfx_lightning_next,
+           OBJECT_OT_uv_effects_add, OBJECT_OT_uv_effects_demo, OBJECT_OT_uv_effects_reset,
+           OBJECT_OT_uv_effects_texture, OBJECT_OT_uv_effects_rotate, OBJECT_OT_uvfx_mesh, OBJECT_OT_uvfx_slash,
            OBJECT_OT_uvfx_face_uv, OBJECT_OT_uvfx_restore_face_uv,
            VIEW3D_PT_uvfx_mesh, VIEW3D_PT_uv_effects, VIEW3D_PT_uvfx_common_uv,
            VIEW3D_PT_uvfx_layout, VIEW3D_PT_uvfx_face_uv, VIEW3D_PT_uvfx_vertex_color)
@@ -1860,6 +2555,9 @@ def register():
     bpy.types.WindowManager.uvfx_flow_strength = bpy.props.FloatProperty(name="扭曲强度", default=0.1, update=update_texture_transform)
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    bpy.types.WindowManager.uvfx_slash_preview = bpy.props.PointerProperty(type=UVFX_PG_slash_preview)
+    bpy.app.handlers.undo_pre.append(clear_slash_session)
+    bpy.app.handlers.load_pre.append(clear_slash_session)
     keyconfig = bpy.context.window_manager.keyconfigs.addon
     if keyconfig:
         keymap = keyconfig.keymaps.new(name="Mesh", space_type="EMPTY")
@@ -1904,6 +2602,11 @@ def register():
 
 def unregister():
     global _preview_handle, _seam_handle
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre):
+        if clear_slash_session in handlers:
+            handlers.remove(clear_slash_session)
+    clear_slash_session()
+    del bpy.types.WindowManager.uvfx_slash_preview
     for keymap, item in _uvfx_transform_keys:
         keymap.keymap_items.remove(item)
     _uvfx_transform_keys.clear()
