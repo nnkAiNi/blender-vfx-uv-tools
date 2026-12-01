@@ -1,7 +1,7 @@
 bl_info = {
     "name": "UV Effects Modifier",
-    "author": "Codex",
-    "version": (0, 4, 52),
+    "author": "nnk",
+    "version": (0, 4, 56),
     "blender": (5, 3, 0),
     "location": "Object > UV Effects",
     "category": "Object",
@@ -417,6 +417,72 @@ def draw_uv_preview():
         blf.draw(0, label)
     finally:
         gpu.state.blend_set("NONE")
+
+
+def uv_curve_route(tree):
+    if tree.nodes.get("UVFX Atlas Source"):
+        return None
+    curves = {node.label: node for node in tree.nodes if node.bl_idname == "ShaderNodeFloatCurve"}
+    remap = curves.get("Stretch / Squeeze")
+    falloff = curves.get("Soft Offset Falloff")
+    if not remap or not falloff or not remap.inputs[1].is_linked:
+        return None
+    coordinate = remap.inputs[1].links[0].from_socket
+    split = coordinate.node
+    if split.bl_idname != "ShaderNodeSeparateXYZ" or coordinate.name not in {"X", "Y"}:
+        return None
+    if not falloff.inputs[1].is_linked or falloff.inputs[1].links[0].from_socket != coordinate:
+        return None
+    radial = 0 if coordinate.name == "X" else 1
+    tangent = 1 - radial
+    for link in remap.outputs[0].links:
+        combine = link.to_node
+        if combine.bl_idname != "ShaderNodeCombineXYZ" or link.to_socket != combine.inputs[radial]:
+            continue
+        tangent_links = combine.inputs[tangent].links
+        if not tangent_links:
+            continue
+        offset = tangent_links[0].from_node
+        if offset.bl_idname == "ShaderNodeMath" and offset.operation == "ADD" and offset.inputs[0].is_linked:
+            if offset.inputs[0].links[0].from_socket == split.outputs[tangent]:
+                return radial, split, remap, falloff, offset, combine
+    return None
+
+
+class OBJECT_OT_uv_effects_axis(bpy.types.Operator):
+    bl_idname = "object.uv_effects_axis"
+    bl_label = "曲线轴"
+    bl_options = {"UNDO"}
+
+    axis: bpy.props.EnumProperty(items=(("U", "U", "横向"), ("V", "V", "纵向")))
+
+    @classmethod
+    def poll(cls, context):
+        modifier = active_effect(context)
+        return modifier is not None and uv_curve_route(modifier.node_group) is not None
+
+    def execute(self, context):
+        modifier = active_effect(context)
+        tree = modifier.node_group
+        route = uv_curve_route(tree)
+        radial = 0 if self.axis == "U" else 1
+        if route[0] == radial:
+            return {"FINISHED"}
+        if tree.users > 1:
+            tree = tree.copy()
+            modifier.node_group = tree
+            route = uv_curve_route(tree)
+        _, split, remap, falloff, offset, combine = route
+        tangent = 1 - radial
+        link = tree.links.new
+        link(split.outputs[radial], remap.inputs[1])
+        link(split.outputs[radial], falloff.inputs[1])
+        link(split.outputs[tangent], offset.inputs[0])
+        link(remap.outputs[0], combine.inputs[radial])
+        link(offset.outputs[0], combine.inputs[tangent])
+        tree.update_tag()
+        context.object.update_tag()
+        return {"FINISHED"}
 
 
 class OBJECT_OT_uv_effects_reset(bpy.types.Operator):
@@ -919,6 +985,12 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
         maps.prop_search(parameter(modifier, "Source UV"), "value",
                          context.object.data, "uv_layers", text="输入")
         maps.prop(parameter(modifier, "Output UV"), "value", text="输出")
+        route = uv_curve_route(modifier.node_group)
+        if route is not None:
+            axes = channels.row(align=True)
+            axes.label(text="曲线轴")
+            for index, axis in enumerate(("U", "V")):
+                axes.operator(OBJECT_OT_uv_effects_axis.bl_idname, text=axis, depress=index == route[0]).axis = axis
         comparison = channels.row(align=True)
         comparison.prop(context.window_manager, "uv_effects_preview", text="结果 UV 预览")
         image_toggle = comparison.row(align=True)
@@ -1218,7 +1290,8 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
                 selected.select_set(False)
             obj.select_set(True)
             context.view_layer.objects.active = obj
-            add_modifier(obj, mesh.uv_layers.active.name, "UV_Effects", "V")
+            axis = "V" if self.shape == "RING" else "U"
+            add_modifier(obj, mesh.uv_layers.active.name, "UV_Effects", axis)
         obj["uvfx_mesh"] = {field: getattr(self, field) for field in
                            ("shape", "length", "width", "inner_radius", "arc", "segments", "rows")}
         return {"FINISHED"}
@@ -2631,10 +2704,15 @@ class VIEW3D_PT_uvfx_mesh(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "UV Effects"
     bl_order = 10
-    bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
         layout = self.layout
+        row = layout.row(align=True)
+        button = row.row(align=True)
+        button.enabled = _update_job is None
+        label = "检查更新" if _update_job is None else "正在检查"
+        button.operator(OBJECT_OT_uvfx_update.bl_idname, text=label, icon="FILE_REFRESH")
+        row.label(text=".".join(map(str, bl_info["version"])))
         settings = context.window_manager.uvfx_slash_preview
         if _slash_session:
             draw_slash_settings(layout.box(), settings)
@@ -3223,9 +3301,187 @@ class VIEW3D_PT_uvfx_face_uv(bpy.types.Panel):
         row.operator(OBJECT_OT_uvfx_restore_face_uv.bl_idname)
 
 
-CLASSES = (UVFX_PG_slash_preview, OBJECT_OT_uvfx_slash_finish, OBJECT_OT_uvfx_lightning_next,
+_UPDATE_REPO = "https://github.com/nnkAiNi/blender-vfx-uv-tools.git"
+_UPDATE_RAW = "https://raw.githubusercontent.com/nnkAiNi/blender-vfx-uv-tools/main/uv_effects_modifier.py"
+_UPDATE_MAX_BYTES = 2 * 1024 * 1024
+_update_job = None
+
+
+def download_uvfx_update():
+    import os
+    import subprocess
+    import tempfile
+    from urllib.error import URLError
+    from urllib.request import urlopen
+
+    try:
+        with urlopen(_UPDATE_RAW, timeout=8) as response:
+            return response.read(_UPDATE_MAX_BYTES + 1)
+    except (URLError, TimeoutError):
+        # Private repositories can be read through the user's existing Git credential helper.
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never")
+        options = {"env": env, "capture_output": True, "check": True, "timeout": 15,
+                   "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        try:
+            with tempfile.TemporaryDirectory(prefix="uvfx-update-") as path:
+                subprocess.run(["git", "init", "--bare", "--quiet", path], **options)
+                git = ["git", "-C", path]
+                subprocess.run([*git, "fetch", "--quiet", "--depth=1", _UPDATE_REPO, "refs/heads/main"], **options)
+                return subprocess.run([*git, "show", "FETCH_HEAD:uv_effects_modifier.py"], **options).stdout
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("无法读取 GitHub 主分支。私有仓库需要本机 Git 已登录并有读取权限。") from None
+
+
+def uvfx_update_version(source):
+    import ast
+
+    if len(source) > _UPDATE_MAX_BYTES:
+        raise ValueError("下载的脚本超出大小限制")
+    tree = ast.parse(source, filename="uv_effects_modifier.py")
+    compile(tree, "uv_effects_modifier.py", "exec")
+    info = next((ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "bl_info" for target in node.targets)), None)
+    if not isinstance(info, dict) or info.get("name") != bl_info["name"]:
+        raise ValueError("下载文件无法识别为 UV Effects 插件")
+    version = info.get("version")
+    if not isinstance(version, tuple) or len(version) != 3 or any(type(part) is not int or part < 0 for part in version):
+        raise ValueError("下载文件的版本号无效")
+    if tuple(info.get("blender", ())) > bpy.app.version:
+        raise ValueError("此更新需要更高版本的 Blender")
+    return version
+
+
+def replace_uvfx_script(path, source):
+    import os
+    from importlib.util import cache_from_source
+    from pathlib import Path
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(dir=path.parent, prefix=".uvfx-", suffix=".tmp", delete=False) as stream:
+        staging = Path(stream.name)
+        try:
+            stream.write(source)
+        except OSError:
+            stream.close()
+            staging.unlink(missing_ok=True)
+            raise
+    try:
+        Path(cache_from_source(str(path))).unlink(missing_ok=True)
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def install_uvfx_update(source, version):
+    import addon_utils
+    import sys
+    from pathlib import Path
+
+    name = __name__
+    path = Path(__file__).resolve()
+    previous = path.read_bytes()
+    if uvfx_update_version(previous) != bl_info["version"]:
+        raise RuntimeError("本地脚本已变更，请先重新加载插件")
+    errors = []
+    addon_utils.disable(name, handle_error=errors.append)
+    if errors:
+        raise RuntimeError("旧版插件卸载失败，请重启 Blender 后重试")
+
+    def load():
+        sys.modules.pop(name, None)
+        return addon_utils.enable(name, handle_error=errors.append)
+
+    try:
+        replace_uvfx_script(path, source)
+        loaded = load()
+        if loaded is None or Path(loaded.__file__).resolve() != path or loaded.bl_info["version"] != version:
+            raise RuntimeError("新版插件加载失败")
+    except Exception:
+        if addon_utils.check(name)[1]:
+            addon_utils.disable(name, handle_error=errors.append)
+        replace_uvfx_script(path, previous)
+        restored = load()
+        if restored is None:
+            raise RuntimeError("旧脚本已恢复，请重启 Blender 加载") from None
+        raise RuntimeError("更新失败，已恢复并重载旧版插件") from None
+
+
+def uvfx_update_popup(message, icon="INFO"):
+    def draw(menu, context):
+        menu.layout.label(text=message)
+
+    bpy.context.window_manager.popup_menu(draw, title="UV Effects", icon=icon)
+
+
+def finish_uvfx_update():
+    from queue import Empty
+
+    global _update_job
+    if _update_job is None:
+        return None
+    try:
+        source, error = _update_job.get_nowait()
+    except Empty:
+        return 0.2
+    wm = bpy.context.window_manager
+    if _slash_session or any(window.modal_operators for window in wm.windows):
+        _update_job.put((source, error))
+        return 0.25
+
+    _update_job = None
+    try:
+        if error:
+            raise error
+        version = uvfx_update_version(source)
+        remote = ".".join(map(str, version))
+        if version <= bl_info["version"]:
+            current = ".".join(map(str, bl_info["version"]))
+            uvfx_update_popup(f"本地 {current} · GitHub {remote}，无需更新")
+        else:
+            install_uvfx_update(source, version)
+            uvfx_update_popup(f"已更新并重载 {remote}", "CHECKMARK")
+    except (OSError, RuntimeError, SyntaxError, ValueError) as exc:
+        uvfx_update_popup(f"更新失败：{exc}", "ERROR")
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+    return None
+
+
+class OBJECT_OT_uvfx_update(bpy.types.Operator):
+    bl_idname = "object.uvfx_update"
+    bl_label = "检查更新"
+    bl_description = "从 GitHub 下载比本地新的插件版本，并重新加载 UV Effects"
+
+    def execute(self, context):
+        import addon_utils
+        from queue import Queue
+        from threading import Thread
+
+        global _update_job
+        if _update_job is not None:
+            return {"CANCELLED"}
+        if not addon_utils.check(__name__)[1]:
+            self.report({"WARNING"}, "请先在 Blender 插件设置中启用 UV Effects")
+            return {"CANCELLED"}
+        queue = Queue()
+
+        def download():
+            try:
+                queue.put((download_uvfx_update(), None))
+            except Exception as exc:
+                queue.put((None, exc))
+
+        _update_job = queue
+        Thread(target=download, daemon=True, name="UVFX update download").start()
+        bpy.app.timers.register(finish_uvfx_update, first_interval=0.2)
+        return {"FINISHED"}
+
+
+CLASSES = (OBJECT_OT_uvfx_update, UVFX_PG_slash_preview, OBJECT_OT_uvfx_slash_finish, OBJECT_OT_uvfx_lightning_next,
            OBJECT_OT_uvfx_gather_reset,
-           OBJECT_OT_uv_effects_add, OBJECT_OT_uv_effects_demo, OBJECT_OT_uv_effects_reset,
+           OBJECT_OT_uv_effects_add, OBJECT_OT_uv_effects_demo, OBJECT_OT_uv_effects_axis, OBJECT_OT_uv_effects_reset,
            OBJECT_OT_uv_effects_texture, OBJECT_OT_uv_effects_rotate, OBJECT_OT_uvfx_mesh, OBJECT_OT_uvfx_slash,
            OBJECT_OT_uvfx_face_uv, OBJECT_OT_uvfx_restore_face_uv,
            VIEW3D_PT_uvfx_mesh, VIEW3D_PT_uv_effects, VIEW3D_PT_uvfx_common_uv,
@@ -3337,7 +3593,11 @@ def register():
 
 
 def unregister():
-    global _preview_handle, _seam_handle
+    global _preview_handle, _seam_handle, _update_job
+    if _update_job is not None:
+        if bpy.app.timers.is_registered(finish_uvfx_update):
+            bpy.app.timers.unregister(finish_uvfx_update)
+        _update_job = None
     for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre):
         if clear_slash_session in handlers:
             handlers.remove(clear_slash_session)
