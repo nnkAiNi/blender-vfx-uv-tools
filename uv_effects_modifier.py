@@ -1,7 +1,7 @@
 bl_info = {
     "name": "UV Effects Modifier",
     "author": "Codex",
-    "version": (0, 4, 39),
+    "version": (0, 4, 52),
     "blender": (5, 3, 0),
     "location": "Object > UV Effects",
     "category": "Object",
@@ -267,23 +267,6 @@ def preview_layout(points, width, height):
     return left, bottom, side, scale, min_u, min_v
 
 
-def edit_uv_edges(mesh, name):
-    import bmesh
-
-    editable = bmesh.from_edit_mesh(mesh)
-    layer = editable.loops.layers.uv.get(name)
-    if not layer:
-        return []
-    points = []
-    step = max(1, math.ceil(len(editable.faces) / 6000))
-    for index, face in enumerate(editable.faces):
-        if index % step or face.hide:
-            continue
-        for loop in face.loops:
-            points.extend((tuple(loop[layer].uv), tuple(loop.link_loop_next[layer].uv)))
-    return points
-
-
 def preview_uv_data(context, modifier, obj=None):
     obj = obj if obj is not None else context.object
     mesh = obj.evaluated_get(context.evaluated_depsgraph_get()).data
@@ -295,28 +278,43 @@ def preview_uv_data(context, modifier, obj=None):
     return mesh, source, target
 
 
-def edit_uv_selection(mesh, name, select_mode):
+def edit_uv_preview_data(mesh, name, select_mode):
     import bmesh
 
-    editable = bmesh.from_edit_mesh(mesh)
-    layer = editable.loops.layers.uv.get(name)
-    borders, dots = [], set()
-    if layer is None:
-        return borders, dots
-    vertices, edges, faces = select_mode
-    for face in editable.faces:
-        if face.hide:
-            continue
-        for loop in face.loops:
-            coord = tuple(loop[layer].uv)
-            if (faces and face.select) or (edges and loop.edge.select and not loop.edge.hide):
-                following = tuple(loop.link_loop_next[layer].uv)
-                borders.extend((coord, following))
-                if coord == following:
+    # Creating Python loop wrappers can add a BMesh layer and invalidate pointers held by a native UV transform.
+    # Only traverse the copy so Blender can keep using the original edit mesh during redraw.
+    snapshot = bmesh.from_edit_mesh(mesh).copy()
+    points, borders, dots = [], [], set()
+    try:
+        layer = snapshot.loops.layers.uv.get(name)
+        if layer is None:
+            return points, borders, dots
+        vertices, edges, faces = select_mode
+        step = max(1, math.ceil(len(snapshot.faces) / 6000))
+        for index, face in enumerate(snapshot.faces):
+            if face.hide:
+                continue
+            draw_face = index % step == 0
+            selected_face = faces and face.select
+            for loop in face.loops:
+                selected_edge = edges and loop.edge.select and not loop.edge.hide
+                selected_vertex = vertices and loop.vert.select and not loop.vert.hide
+                if not (draw_face or selected_face or selected_edge or selected_vertex):
+                    continue
+                coord = tuple(loop[layer].uv)
+                if draw_face or selected_face or selected_edge:
+                    following = tuple(loop.link_loop_next[layer].uv)
+                    if draw_face:
+                        points.extend((coord, following))
+                    if selected_face or selected_edge:
+                        borders.extend((coord, following))
+                        if coord == following:
+                            dots.add(coord)
+                if selected_vertex:
                     dots.add(coord)
-            if vertices and loop.vert.select and not loop.vert.hide:
-                dots.add(coord)
-    return borders, dots
+        return points, borders, dots
+    finally:
+        snapshot.free()
 
 
 def draw_uv_preview():
@@ -324,13 +322,15 @@ def draw_uv_preview():
     if not context.window_manager.uv_effects_preview:
         return
     modifier = active_effect(context)
-    preview_obj = None
-    if context.mode == "OBJECT" and modifier:
+    gather_material = _slash_session.get("gather_material") if context.mode == "OBJECT" else None
+    preview_obj = _slash_session.get("preview") if gather_material else None
+    if not preview_obj and context.mode == "OBJECT" and modifier:
         preview_obj = slash_preview_for(context.object)
         if preview_obj:
             modifier = preview_obj.modifiers.get(modifier.name) or modifier
     region = context.region
-    if not region or (context.mode != "EDIT_MESH" and (context.mode != "OBJECT" or not modifier)):
+    if not region or (context.mode != "EDIT_MESH"
+                      and (context.mode != "OBJECT" or not (modifier or preview_obj))):
         return
 
     import blf
@@ -342,10 +342,13 @@ def draw_uv_preview():
         edit_mesh = context.edit_object.data
         active = edit_mesh.uv_layers.active
         target = active.name if active else ""
-        after = edit_uv_edges(edit_mesh, target)
-        selected_edges, selected_points = edit_uv_selection(
+        after, selected_edges, selected_points = edit_uv_preview_data(
             edit_mesh, target, context.tool_settings.mesh_select_mode
         )
+    elif gather_material and preview_obj:
+        mesh = preview_obj.data
+        target = gather_material.node_tree.nodes["UVFX Gather UV"].uv_map
+        after = uv_edges(mesh, target)
     else:
         mesh, source, target = preview_uv_data(context, modifier, preview_obj)
         if not mesh:
@@ -357,7 +360,7 @@ def draw_uv_preview():
     left, bottom, side, scale, min_u, min_v = layout
     shader = gpu.shader.from_builtin("UNIFORM_COLOR")
     texture = None
-    if context.window_manager.uv_effects_uv_texture and context.mode == "OBJECT":
+    if not gather_material and context.window_manager.uv_effects_uv_texture and context.mode == "OBJECT":
         image = preview_image(context)
         if image:
             try:
@@ -1269,7 +1272,10 @@ def draw_uv_seams():
 _SLASH_FIELDS = ("style", "radius", "arc", "length", "rise", "segments", "rows",
                  "head_width", "middle_width", "tail_width", "thickness", "jaggedness", "seed",
                  "detail_seed", "main_bends", "lock_main", "height", "base_radius", "waist_radius",
-                 "top_radius", "turns", "funnel_twist", "ribbon_width", "ribbon_tilt", "ribbon_cross")
+                 "top_radius", "turns", "funnel_twist", "ribbon_width", "ribbon_tilt", "ribbon_cross",
+                 "gather_count", "gather_variation", "gather_direction", "gather_width_variation",
+                 "gather_bake_phase", "gather_keep_material", "gather_atlas", "gather_atlas_axis",
+                 "gather_atlas_seed", "gather_atlas_tiles", "gather_atlas_stack", "gather_atlas_spread")
 
 
 def lightning_points(settings):
@@ -1359,8 +1365,9 @@ def slash_stations(settings):
 
 
 _TORNADO_STYLES = {"FUNNEL", "HELIX"}
-_GRID_STYLE_LABELS = {"LIGHTNING": "闪电", "FUNNEL": "龙卷", "HELIX": "龙卷"}
-_GRID_STYLE_NAMES = {"LIGHTNING": "UVFX Lightning", "FUNNEL": "UVFX Funnel", "HELIX": "UVFX Helix"}
+_GRID_STYLE_LABELS = {"LIGHTNING": "闪电", "FUNNEL": "龙卷", "HELIX": "龙卷", "GATHER": "聚气"}
+_GRID_STYLE_NAMES = {"LIGHTNING": "UVFX Lightning", "FUNNEL": "UVFX Funnel",
+                     "HELIX": "UVFX Helix", "GATHER": "UVFX Gather"}
 
 
 def tornado_geometry(settings):
@@ -1408,7 +1415,348 @@ def tornado_geometry(settings):
     return vertices, faces, coords
 
 
+_GATHER_DIRECTIONS = (
+    ("MIXED", "混合", "混合顺弯、反弯、S 形与反 S 形"),
+    ("FORWARD", "顺弯", "从外向内逆时针弯曲"),
+    ("REVERSE", "反弯", "从外向内顺时针弯曲"),
+    ("SERPENTINE", "S 形与反 S 形", "交替向两侧弯曲，混合两种镜像形状"),
+)
+
+
+def gather_geometry(settings):
+    import random
+    from mathutils import Vector
+
+    vertices, faces, coords = [], [], []
+    group_total = settings.gather_count
+    segments, rows = settings.segments, settings.rows
+    stride = rows + 1
+    variation = settings.gather_variation
+    width_variation = settings.gather_width_variation
+    profiles = {
+        "MIXED": [(1, False), (-1, False), (1, True), (-1, True)],
+        "FORWARD": [(1, False)],
+        "REVERSE": [(-1, False)],
+        "SERPENTINE": [(1, True), (-1, True)],
+    }[settings.gather_direction]
+    random.Random(settings.seed ^ 0x5A17).shuffle(profiles)
+    for group in range(group_total):
+        rng = random.Random((settings.seed << 32) ^ group)
+        angle = math.tau * (group + rng.uniform(-0.9, 0.9) * variation) / group_total
+        radius = settings.radius * (1 + rng.uniform(-0.55, 0.55) * variation)
+        swing = settings.arc * (1 + rng.uniform(-0.98, 1.25) * variation)
+        elevation = settings.height * rng.uniform(-1, 1) * variation
+        width = settings.ribbon_width * (1 + rng.uniform(-0.65, 0.65) * variation)
+        # Monotonic Bézier progress lets each strip turn early, late, or gradually.
+        early, late = sorted((rng.random(), rng.random()))
+        early = (1 - variation) / 3 + variation * early
+        late = (1 - variation) * 2 / 3 + variation * late
+        radius_power = 2 ** (rng.uniform(-1, 1) * variation)
+        direction, serpentine = profiles[group % len(profiles)]
+        wave_strength = 0.33 + rng.uniform(-0.08, 0.12) * variation
+        width *= 2 ** (rng.uniform(-1.4, 1.0) * width_variation)
+        width_peak = 0.5 + rng.uniform(-0.35, 0.35) * width_variation
+        centers, widths = [], []
+        for index in range(segments + 1):
+            progress = index / segments
+            remaining = 1 - progress
+            if progress <= width_peak:
+                width_progress = 0.5 * progress / width_peak
+            else:
+                width_progress = 1 - 0.5 * remaining / (1 - width_peak)
+            widths.append(width * (0.12 + 0.88 * math.sin(math.pi * width_progress)))
+            turn_progress = (3 * early * remaining ** 2 * progress
+                             + 3 * late * remaining * progress ** 2 + progress ** 3)
+            if serpentine:
+                turn_progress = 0.35 * turn_progress + wave_strength * math.sin(math.tau * turn_progress)
+            heading = angle + direction * swing * turn_progress
+            distance = radius * (0.025 + 0.975 * remaining ** radius_power)
+            centers.append(Vector((distance * math.cos(heading), distance * math.sin(heading),
+                                   elevation * remaining * remaining)))
+        for cross_index in range(2 if settings.ribbon_cross else 1):
+            start = len(vertices)
+            for index, center in enumerate(centers):
+                tangent = centers[min(index + 1, segments)] - centers[max(index - 1, 0)]
+                side = tangent.cross(Vector((0, 0, 1))).normalized()
+                if cross_index:
+                    side = tangent.normalized().cross(side)
+                for row in range(stride):
+                    vertices.append(tuple(center + side * (widths[index] * (row / rows - 0.5))))
+            for index in range(segments):
+                for row in range(rows):
+                    first = start + index * stride + row
+                    faces.append((first, first + stride, first + stride + 1, first + 1))
+                    u_min, u_max = index / segments, (index + 1) / segments
+                    v_min, v_max = row / rows, (row + 1) / rows
+                    coords.extend(((u_min, v_min), (u_max, v_min), (u_max, v_max), (u_min, v_max)))
+    return vertices, faces, coords
+
+
+_GATHER_BAKED_UV = "uvfx_gather_baked_uv"
+_GATHER_ATLAS_UV = "uvfx_gather_atlas_uv"
+_GATHER_ATLAS_AXIS = "uvfx_gather_atlas_axis"
+_GATHER_ATLAS_SEED = "uvfx_gather_atlas_seed"
+_GATHER_ATLAS_TILES = "uvfx_gather_atlas_tiles"
+_GATHER_ATLAS_STACK = "uvfx_gather_atlas_stack"
+_GATHER_ATLAS_SPREAD = "uvfx_gather_atlas_spread"
+_GATHER_ATLAS_LANES = "uvfx_gather_atlas_lanes"
+_GATHER_ATLAS_AXES = (("U", "横条", "沿 U 从外端到中心"), ("V", "竖条", "沿 V 从外端到中心"))
+_GATHER_ATLAS_ORIGIN = "UVFX Atlas Origin"
+_GATHER_ATLAS_SIZE = "UVFX Atlas Size"
+
+
+def gather_atlas_rectangles(settings):
+    import random
+
+    rng = random.Random(settings.gather_atlas_seed ^ 0x739C)
+    width = 1 / settings.gather_atlas_tiles
+    spread = settings.gather_atlas_spread
+    margin = 0.008
+    rectangles = []
+    for lane in range(settings.gather_count):
+        height = min(0.98, max(0.10, 0.62 + rng.uniform(-0.26, 0.26) * spread))
+        position = min(1, max(0, 0.5 + rng.uniform(-0.5, 0.5) * spread))
+        bottom = margin + (1 - height - 2 * margin) * position
+        rectangles.append((lane * width, bottom, width, height))
+    rng.shuffle(rectangles)
+    return rectangles
+
+
+def transform_gather_atlas(mesh, layer, rectangles, axis, unpack=False):
+    from array import array
+
+    coords = array("f", [0.0]) * (2 * len(mesh.loops))
+    layer.uv.foreach_get("vector", coords)
+    for face, (left, bottom, width, height) in zip(mesh.polygons, rectangles):
+        for loop in face.loop_indices:
+            index = 2 * loop
+            u, v = coords[index], coords[index + 1]
+            if unpack:
+                u, v = (u - left) / width, (v - bottom) / height
+                if axis == "V":
+                    u, v = v, u
+            else:
+                if axis == "V":
+                    u, v = v, u
+                u, v = left + u * width, bottom + v * height
+            coords[index], coords[index + 1] = u, v
+    layer.uv.foreach_set("vector", coords)
+
+
+def update_gather_atlas(mesh, uv_name, settings, groups):
+    old_name = mesh.get(_GATHER_ATLAS_UV)
+    axis = settings.gather_atlas_axis
+    old_axis = mesh.get(_GATHER_ATLAS_AXIS, "V")
+    tiles = settings.gather_atlas_tiles
+    stacked = settings.gather_atlas_stack
+    same_seed = mesh.get(_GATHER_ATLAS_SEED) == settings.gather_atlas_seed
+    same_spread = mesh.get(_GATHER_ATLAS_SPREAD, 1.0) == settings.gather_atlas_spread
+    group_ids = mesh.attributes.get("UVFX Group ID")
+    same_groups = old_name and group_ids.data[-1].value == settings.gather_count - 1
+    if (old_name == uv_name and settings.gather_atlas and same_seed and same_spread and same_groups
+            and old_axis == axis and mesh.get(_GATHER_ATLAS_TILES) == tiles
+            and bool(mesh.get(_GATHER_ATLAS_STACK)) == stacked):
+        return
+    origin = mesh.attributes.get(_GATHER_ATLAS_ORIGIN)
+    size = mesh.attributes.get(_GATHER_ATLAS_SIZE)
+    old_layer = mesh.uv_layers.get(old_name) if old_name else None
+    old_rectangles = None
+    if old_layer is not None and origin is not None and size is not None:
+        old_rectangles = [(o.vector.x, o.vector.y, s.vector.x, s.vector.y) for o, s in zip(origin.data, size.data)]
+        transform_gather_atlas(mesh, old_layer, old_rectangles, old_axis, unpack=True)
+    if not settings.gather_atlas:
+        for attr in (origin, size):
+            if attr is not None:
+                mesh.attributes.remove(attr)
+        if old_name:
+            del mesh[_GATHER_ATLAS_UV]
+            del mesh[_GATHER_ATLAS_SEED]
+            for name in (_GATHER_ATLAS_AXIS, _GATHER_ATLAS_TILES, _GATHER_ATLAS_STACK,
+                         _GATHER_ATLAS_LANES, _GATHER_ATLAS_SPREAD):
+                if name in mesh:
+                    del mesh[name]
+        return
+    origin = origin if origin is not None else mesh.attributes.new(_GATHER_ATLAS_ORIGIN, "FLOAT_VECTOR", "FACE")
+    size = size if size is not None else mesh.attributes.new(_GATHER_ATLAS_SIZE, "FLOAT_VECTOR", "FACE")
+    if old_name == uv_name and same_seed and same_spread and same_groups and old_rectangles is not None:
+        faces_per_group = len(groups) // settings.gather_count
+        layout = old_rectangles[::faces_per_group]
+        if old_axis == "U":
+            layout = [(y, x, h, w) for x, y, w, h in layout]
+        lanes = mesh.get(_GATHER_ATLAS_LANES)
+        if lanes is None:
+            by_start = {left: lane for lane, left in enumerate(sorted({rect[0] for rect in layout}))}
+            lanes = [by_start[left] for left, _, _, _ in layout]
+    else:
+        layout = gather_atlas_rectangles(settings)
+        lanes = [round(left * tiles) for left, _, _, _ in layout]
+    width = 1 if stacked else 1 / tiles
+    layout = [(0 if stacked else lane * width, bottom, width, height)
+              for lane, (_, bottom, _, height) in zip(lanes, layout)]
+    if axis == "U":
+        layout = [(y, x, h, w) for x, y, w, h in layout]
+    rectangles = [layout[group] for group in groups]
+    transform_gather_atlas(mesh, mesh.uv_layers[uv_name], rectangles, axis)
+    origin.data.foreach_set("vector", [value for x, y, _, _ in rectangles for value in (x, y, 0)])
+    axis_value = 2 if axis == "U" else 1
+    size.data.foreach_set("vector", [value for _, _, w, h in rectangles for value in (w, h, axis_value)])
+    mesh[_GATHER_ATLAS_UV] = uv_name
+    mesh[_GATHER_ATLAS_AXIS] = axis
+    mesh[_GATHER_ATLAS_SEED] = settings.gather_atlas_seed
+    mesh[_GATHER_ATLAS_TILES] = tiles
+    mesh[_GATHER_ATLAS_STACK] = stacked
+    mesh[_GATHER_ATLAS_SPREAD] = settings.gather_atlas_spread
+    mesh[_GATHER_ATLAS_LANES] = list(lanes)
+
+
+def swap_gather_uv_axes(tree, vector_socket):
+    separate = tree.nodes.new("ShaderNodeSeparateXYZ")
+    combine = tree.nodes.new("ShaderNodeCombineXYZ")
+    tree.links.new(vector_socket, separate.inputs[0])
+    for output_axis, input_axis in enumerate((1, 0, 2)):
+        tree.links.new(separate.outputs[input_axis], combine.inputs[output_axis])
+    return combine.outputs[0]
+
+
+def configure_gather_atlas_axis(tree, split, value, size):
+    nodes, link = tree.nodes, tree.links.new
+    if nodes.get("UVFX Atlas Horizontal"):
+        return
+    axes = nodes.new("ShaderNodeSeparateXYZ")
+    link(size, axes.inputs[0])
+    horizontal = nodes.new("ShaderNodeMath")
+    horizontal.name = "UVFX Atlas Horizontal"
+    horizontal.operation = "GREATER_THAN"
+    link(axes.outputs["Z"], horizontal.inputs[0])
+    horizontal.inputs[1].default_value = 1.5
+    # The original curve wiring expects a vertical atlas. Swap its input and output for horizontal strips.
+    normalized = split.inputs[0].links[0].from_node.inputs["True"]
+    repacked = value.links[0].from_node.inputs["True"].links[0].from_node
+    scaled = repacked.inputs[0].links[0].from_node.inputs[0]
+    for socket in (normalized, scaled):
+        source = socket.links[0].from_socket
+        switch = nodes.new("GeometryNodeSwitch")
+        switch.input_type = "VECTOR"
+        link(horizontal.outputs[0], switch.inputs["Switch"])
+        link(source, switch.inputs["False"])
+        link(swap_gather_uv_axes(tree, source), switch.inputs["True"])
+        link(switch.outputs[0], socket)
+
+
+def configure_gather_atlas_curve(modifier, uv_name):
+    tree = modifier.node_group
+    match = tree.nodes.get("UVFX Atlas Source")
+    if match and match.inputs[1].default_value == uv_name and tree.nodes.get("UVFX Atlas Horizontal"):
+        return
+    if tree.users > 1:
+        tree = tree.copy()
+        modifier.node_group = tree
+    nodes, link = tree.nodes, tree.links.new
+    match = nodes.get("UVFX Atlas Source")
+    remap = next(node for node in nodes if node.label == "Stretch / Squeeze")
+    coordinate = remap.inputs[1].links[0].from_socket
+    split = coordinate.node
+    store = next(node for node in nodes if node.bl_idname == "GeometryNodeStoreNamedAttribute"
+                 and node.inputs["Name"].links)
+    value = next(socket for socket in store.inputs if socket.name == "Value" and socket.enabled)
+    if match:
+        match.inputs[1].default_value = uv_name
+        size = next(node for node in nodes if node.bl_idname == "GeometryNodeInputNamedAttribute"
+                    and node.inputs["Name"].default_value == _GATHER_ATLAS_SIZE)
+        configure_gather_atlas_axis(tree, split, value, size.outputs["Attribute"])
+        return
+    packed = split.inputs[0].links[0].from_socket
+    remapped = value.links[0].from_socket
+
+    def vector(operation, first, second):
+        node = nodes.new("ShaderNodeVectorMath")
+        node.operation = operation
+        link(first, node.inputs[0])
+        link(second, node.inputs[1])
+        return node.outputs[0]
+
+    def atlas_switch(ordinary, atlas):
+        node = nodes.new("GeometryNodeSwitch")
+        node.input_type = "VECTOR"
+        link(enabled.outputs[0], node.inputs["Switch"])
+        link(ordinary, node.inputs["False"])
+        link(atlas, node.inputs["True"])
+        return node.outputs[0]
+
+    origin, size = (nodes.new("GeometryNodeInputNamedAttribute") for _ in range(2))
+    for node, name in ((origin, _GATHER_ATLAS_ORIGIN), (size, _GATHER_ATLAS_SIZE)):
+        node.data_type = "FLOAT_VECTOR"
+        node.inputs["Name"].default_value = name
+    match = nodes.new("FunctionNodeCompare")
+    match.name = "UVFX Atlas Source"
+    match.data_type = "STRING"
+    match.operation = "EQUAL"
+    link(packed.node.inputs["Name"].links[0].from_socket, match.inputs[0])
+    match.inputs[1].default_value = uv_name
+    enabled = nodes.new("FunctionNodeBooleanMath")
+    enabled.operation = "AND"
+    link(match.outputs[0], enabled.inputs[0])
+    link(size.outputs["Exists"], enabled.inputs[1])
+    origin_value, size_value = origin.outputs["Attribute"], size.outputs["Attribute"]
+    normalized = vector("DIVIDE", vector("SUBTRACT", packed, origin_value), size_value)
+    if coordinate.name == "X":
+        normalized = swap_gather_uv_axes(tree, normalized)
+        remapped_atlas = swap_gather_uv_axes(tree, remapped)
+    else:
+        remapped_atlas = remapped
+    repacked = vector("ADD", vector("MULTIPLY", remapped_atlas, size_value), origin_value)
+    link(atlas_switch(packed, normalized), split.inputs[0])
+    link(atlas_switch(remapped, repacked), value)
+    configure_gather_atlas_axis(tree, split, value, size_value)
+
+
+def offset_gather_uv(mesh, layer, offsets):
+    from array import array
+
+    if not any(offsets):
+        return
+    coords = array("f", [0.0]) * (2 * len(mesh.loops))
+    layer.uv.foreach_get("vector", coords)
+    for face, offset in zip(mesh.polygons, offsets):
+        if offset:
+            for loop in face.loop_indices:
+                coords[2 * loop] += offset
+    layer.uv.foreach_set("vector", coords)
+
+
+def write_gather_groups(mesh, settings, uv_name):
+    import random
+
+    per_group = settings.segments * settings.rows * (2 if settings.ribbon_cross else 1)
+    ids = mesh.attributes.get("UVFX Group ID") or mesh.attributes.new("UVFX Group ID", "INT", "FACE")
+    phase = mesh.attributes.get("UVFX Flow Phase") or mesh.attributes.new("UVFX Flow Phase", "FLOAT", "FACE")
+    rng = random.Random(settings.seed ^ 0x47AF)
+    phases = [rng.random() for _ in range(settings.gather_count)]
+    groups = [index // per_group for index in range(len(mesh.polygons))]
+    face_phases = [phases[group] for group in groups]
+    baked_name = mesh.get(_GATHER_BAKED_UV, "")
+    old_uv = mesh.uv_layers.get(baked_name) if baked_name else None
+    new_uv = mesh.uv_layers.get(uv_name) if settings.gather_bake_phase and not settings.gather_atlas else None
+    if old_uv is not None:
+        old_phases = [item.value for item in phase.data]
+        if old_uv == new_uv:
+            offset_gather_uv(mesh, new_uv, [new - old for new, old in zip(face_phases, old_phases)])
+        else:
+            offset_gather_uv(mesh, old_uv, [-old for old in old_phases])
+    update_gather_atlas(mesh, uv_name, settings, groups)
+    if new_uv is not None:
+        if old_uv != new_uv:
+            offset_gather_uv(mesh, new_uv, face_phases)
+        mesh[_GATHER_BAKED_UV] = new_uv.name
+    elif baked_name:
+        del mesh[_GATHER_BAKED_UV]
+    ids.data.foreach_set("value", groups)
+    phase.data.foreach_set("value", face_phases)
+
+
 def slash_geometry(settings):
+    if settings.style == "GATHER":
+        return gather_geometry(settings)
     if settings.style in _TORNADO_STYLES:
         return tornado_geometry(settings)
     vertices, faces, coords = [], [], []
@@ -1468,16 +1816,223 @@ def slash_mesh(settings, original=None, source="UVMap"):
         mesh.vertices.foreach_set("co", [coordinate for vertex in vertices for coordinate in vertex])
     else:
         mesh.from_pydata(vertices, [], faces)
-        uv = mesh.uv_layers.new(name=source)
-        uv.uv.foreach_set("vector", [coordinate for pair in coords for coordinate in pair])
         if original is not None:
             for material in original.materials:
                 mesh.materials.append(material)
+    if not mesh.uv_layers.get(source):
+        uv = mesh.uv_layers.new(name=source)
+        uv.uv.foreach_set("vector", [coordinate for pair in coords for coordinate in pair])
+        source = uv.name
+    if settings.style == "GATHER":
+        write_gather_groups(mesh, settings, source)
     mesh.update()
     return mesh, same_topology
 
 
 _slash_session = {}
+
+
+def gather_preview_material(settings, atlas_axis):
+    material = bpy.data.materials.new("UVFX Gather · Temporary Preview")
+    if not material.node_tree:
+        material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    nodes, link = tree.nodes, tree.links.new
+
+    def scalar(operation, first, second=None):
+        node = nodes.new("ShaderNodeMath")
+        node.operation = operation
+        for index, operand in enumerate((first, second)):
+            if isinstance(operand, (int, float)):
+                node.inputs[index].default_value = operand
+            elif operand is not None:
+                link(operand, node.inputs[index])
+        return node.outputs[0]
+
+    uv = nodes.new("ShaderNodeUVMap")
+    uv.name = "UVFX Gather UV"
+    separate = nodes.new("ShaderNodeSeparateXYZ")
+    link(uv.outputs[0], separate.inputs[0])
+    if atlas_axis:
+        atlas_vectors = []
+        for name in (_GATHER_ATLAS_ORIGIN, _GATHER_ATLAS_SIZE):
+            attribute = nodes.new("ShaderNodeAttribute")
+            attribute.attribute_name = name
+            axes = nodes.new("ShaderNodeSeparateXYZ")
+            link(attribute.outputs["Vector"], axes.inputs[0])
+            atlas_vectors.append(axes.outputs)
+        origin, size = atlas_vectors
+        length_axis, width_axis = ("X", "Y") if atlas_axis == "U" else ("Y", "X")
+        along = scalar("DIVIDE", scalar("SUBTRACT", separate.outputs[length_axis], origin[length_axis]), size[length_axis])
+        across = scalar("DIVIDE", scalar("SUBTRACT", separate.outputs[width_axis], origin[width_axis]), size[width_axis])
+    else:
+        along, across = separate.outputs["X"], separate.outputs["Y"]
+    phase = nodes.new("ShaderNodeAttribute")
+    phase.attribute_name = "UVFX Flow Phase"
+    clock = nodes.new("ShaderNodeValue")
+    clock.name = "UVFX Gather Time"
+    baked = nodes.new("ShaderNodeValue")
+    baked.name = "UVFX Gather Phase Baked"
+    along = scalar("SUBTRACT", along, scalar("MULTIPLY", phase.outputs["Fac"], baked.outputs[0]))
+    sample = scalar("SUBTRACT", scalar("ADD", along, phase.outputs["Fac"]), clock.outputs[0])
+    image = nodes.new("ShaderNodeTexImage")
+    image.name = "UVFX Gather Image"
+    image.extension = "REPEAT"
+    image.image = settings.gather_image
+    combine = nodes.new("ShaderNodeCombineXYZ")
+    if atlas_axis:
+        tiled = scalar("ADD", origin[length_axis], scalar("MULTIPLY", size[length_axis], scalar("FRACT", sample)))
+        link(separate.outputs[width_axis], combine.inputs[width_axis])
+        link(tiled, combine.inputs[length_axis])
+    else:
+        link(sample, combine.inputs["X"])
+        link(across, combine.inputs["Y"])
+    link(combine.outputs[0], image.inputs["Vector"])
+    pulse = scalar("POWER", scalar("FRACT", sample), 5.0)
+    fade = scalar("SINE", scalar("MULTIPLY", along, math.pi))
+    edge = scalar("SINE", scalar("MULTIPLY", across, math.pi))
+    mask = nodes.new("ShaderNodeMath")
+    mask.name = "UVFX Gather Mask"
+    mask.operation = "MULTIPLY"
+    link(scalar("MULTIPLY", fade, edge), mask.inputs[0])
+    emission = nodes.new("ShaderNodeEmission")
+    emission.name = "UVFX Gather Color"
+    emission.inputs["Strength"].default_value = 1.4
+    mix = nodes.new("ShaderNodeMixShader")
+    link(mask.outputs[0], mix.inputs[0])
+    link(nodes.new("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[1])
+    link(emission.outputs[0], mix.inputs[2])
+    link(mix.outputs[0], nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
+    procedural = nodes.new("ShaderNodeMath")
+    procedural.name = "UVFX Gather Pulse"
+    procedural.operation = "MULTIPLY"
+    link(pulse, procedural.inputs[0])
+    procedural.inputs[1].default_value = 1.0
+    set_gather_image(material, settings.gather_image)
+    return material
+
+
+def set_gather_image(material, image):
+    tree = material.node_tree
+    texture = tree.nodes["UVFX Gather Image"]
+    texture.image = image
+    mask = tree.nodes["UVFX Gather Mask"].inputs[1]
+    color = tree.nodes["UVFX Gather Color"].inputs["Color"]
+    if image:
+        tree.links.new(texture.outputs["Color"], mask)
+        tree.links.new(texture.outputs["Color"], color)
+    else:
+        tree.links.new(tree.nodes["UVFX Gather Pulse"].outputs[0], mask)
+        for link in list(color.links):
+            tree.links.remove(link)
+        color.default_value = (0.35, 0.8, 1.0, 1.0)
+
+
+def attach_gather_preview(mesh, settings, uv_name):
+    material = _slash_session.get("gather_material")
+    atlas_axis = mesh.get(_GATHER_ATLAS_AXIS, "V") if mesh.get(_GATHER_ATLAS_UV) == uv_name else ""
+    if material is None or material.get("uvfx_gather_atlas_axis") != atlas_axis:
+        previous = material
+        material = gather_preview_material(settings, atlas_axis)
+        material["uvfx_gather_atlas_axis"] = atlas_axis
+        if previous:
+            previous_clock = previous.node_tree.nodes["UVFX Gather Time"].outputs[0]
+            material.node_tree.nodes["UVFX Gather Time"].outputs[0].default_value = previous_clock.default_value
+        _slash_session["gather_material"] = material
+    nodes = material.node_tree.nodes
+    nodes["UVFX Gather UV"].uv_map = uv_name
+    nodes["UVFX Gather Phase Baked"].outputs[0].default_value = float(mesh.get(_GATHER_BAKED_UV) == uv_name)
+    mesh.materials.append(material)
+    mesh.polygons.foreach_set("material_index", [len(mesh.materials) - 1] * len(mesh.polygons))
+
+
+def saved_gather_material(obj):
+    return next((material for material in obj.data.materials
+                 if material and "uvfx_gather_speed" in material), None) if obj else None
+
+
+def save_gather_material(context, obj, material, speed, playing):
+    material.name = "UVFX Gather · Flow"
+    material["uvfx_gather_speed"] = speed
+    material["uvfx_gather_playing"] = playing
+    if playing:
+        scene = context.scene
+        clock = material.node_tree.nodes["UVFX Gather Time"].outputs[0]
+        driver = clock.driver_add("default_value").driver
+        for name, path in (("fps", "render.fps"), ("fps_base", "render.fps_base")):
+            variable = driver.variables.new()
+            variable.name = name
+            variable.type = "SINGLE_PROP"
+            variable.targets[0].id_type = "SCENE"
+            variable.targets[0].id = scene
+            variable.targets[0].data_path = path
+        driver.expression = f"{clock.default_value!r} + (frame - ({scene.frame_current_final!r})) * ({speed!r}) * fps_base / fps"
+    old = saved_gather_material(obj)
+    slots = obj.data.materials
+    if old:
+        index = next(i for i, item in enumerate(slots) if item == old)
+        slots[index] = material
+        if not old.users:
+            bpy.data.materials.remove(old)
+    else:
+        index = len(slots)
+        slots.append(material)
+    obj.data.polygons.foreach_set("material_index", [index] * len(obj.data.polygons))
+    bpy.ops.object.uv_effects_texture("EXEC_DEFAULT", mode="OFF")
+    modifier = active_effect(context)
+    if modifier and material.get("uvfx_gather_atlas_axis"):
+        material.node_tree.nodes["UVFX Gather UV"].uv_map = parameter(modifier, "Output UV").value
+
+
+def update_gather_image(settings, context):
+    material = _slash_session.get("gather_material")
+    if material:
+        set_gather_image(material, settings.gather_image)
+
+
+def tick_gather_preview():
+    import time
+
+    material = _slash_session.get("gather_material")
+    wm = bpy.context.window_manager
+    if material is None or wm is None:
+        return None
+    settings = wm.uvfx_slash_preview
+    if not settings.gather_playing:
+        return None
+    now = time.monotonic()
+    elapsed = now - _slash_session.get("gather_clock", now)
+    _slash_session["gather_clock"] = now
+    clock = material.node_tree.nodes["UVFX Gather Time"].outputs[0]
+    clock.default_value = (clock.default_value + elapsed * settings.gather_speed) % 1.0
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+    return 1 / 30
+
+
+def update_gather_playback(settings, context):
+    _slash_session.pop("gather_clock", None)
+    if settings.gather_playing and _slash_session.get("gather_material"):
+        if not bpy.app.timers.is_registered(tick_gather_preview):
+            bpy.app.timers.register(tick_gather_preview)
+
+
+class OBJECT_OT_uvfx_gather_reset(bpy.types.Operator):
+    bl_idname = "object.uvfx_gather_reset"
+    bl_label = "重置流动"
+
+    def execute(self, context):
+        material = _slash_session.get("gather_material")
+        if not material:
+            return {"CANCELLED"}
+        material.node_tree.nodes["UVFX Gather Time"].outputs[0].default_value = 0
+        _slash_session.pop("gather_clock", None)
+        if context.area:
+            context.area.tag_redraw()
+        return {"FINISHED"}
 
 
 def slash_preview_for(obj):
@@ -1527,11 +2082,17 @@ def rebuild_slash_preview(settings, context):
         _slash_session["lightning_topology"] = topology
     else:
         _slash_session.pop("lightning_topology", None)
-    mesh, same_topology = slash_mesh(settings, source, slash_preview_source(original, source))
+    uv_name = slash_preview_source(original, source)
+    mesh, same_topology = slash_mesh(settings, source, uv_name)
+    old_flow = _slash_session.get("gather_material")
+    if settings.style == "GATHER":
+        attach_gather_preview(mesh, settings, uv_name)
     preview.data = mesh
     _slash_session["rebuild"] = source is not None and not same_topology
     if not previous.users:
         bpy.data.meshes.remove(previous)
+    if old_flow and not old_flow.users and old_flow != _slash_session.get("gather_material"):
+        bpy.data.materials.remove(old_flow)
     if context.area:
         context.area.tag_redraw()
 
@@ -1539,7 +2100,7 @@ def rebuild_slash_preview(settings, context):
 def slash_invalid_width(settings):
     if settings.style == "HELIX":
         return settings.ribbon_width >= settings.height / settings.turns
-    if settings.style in {"LIGHTNING", "FUNNEL"}:
+    if settings.style in {"LIGHTNING", "FUNNEL", "GATHER"}:
         return False
     if settings.style == "ARC":
         limit = 2 * settings.radius
@@ -1551,6 +2112,9 @@ def slash_invalid_width(settings):
 def clear_slash_session(*args):
     if bpy.app.timers.is_registered(flush_slash_preview):
         bpy.app.timers.unregister(flush_slash_preview)
+    if bpy.app.timers.is_registered(tick_gather_preview):
+        bpy.app.timers.unregister(tick_gather_preview)
+    material = _slash_session.get("gather_material")
     preview = _slash_session.pop("preview", None)
     target = _slash_session.get("target")
     layer = _slash_session.get("view_layer")
@@ -1570,13 +2134,15 @@ def clear_slash_session(*args):
                 bpy.data.meshes.remove(mesh)
         except ReferenceError:
             pass
+    if material is not None and not material.users:
+        bpy.data.materials.remove(material)
 
 
 class UVFX_PG_slash_preview(bpy.types.PropertyGroup):
     style: bpy.props.EnumProperty(update=update_slash_preview, name="形状", items=(
         ("ARC", "弧形", ""), ("ELBOW", "L 形", ""), ("STEP", "Z 形折线", ""),
         ("LIGHTNING", "闪电", ""),
-        ("FUNNEL", "漏斗壳", ""), ("HELIX", "螺旋带", ""),
+        ("FUNNEL", "漏斗壳", ""), ("HELIX", "螺旋带", ""), ("GATHER", "聚气", ""),
     ))
     radius: bpy.props.FloatProperty(update=update_slash_preview, name="中心线半径", default=1, min=0.001, step=1)
     arc: bpy.props.FloatProperty(update=update_slash_preview, name="弧度", subtype="ANGLE", default=math.radians(220),
@@ -1608,6 +2174,44 @@ class UVFX_PG_slash_preview(bpy.types.PropertyGroup):
     ribbon_tilt: bpy.props.FloatProperty(update=update_slash_preview, name="面片倾斜", subtype="ANGLE",
                                          min=-math.pi / 2, max=math.pi / 2,
                                          description="0° 竖立，±90° 沿半径横铺")
+    gather_count: bpy.props.IntProperty(update=update_slash_preview, name="风带组数", default=12, min=1, max=64)
+    gather_variation: bpy.props.FloatProperty(update=update_slash_preview, name="形状随机", default=0.8, min=0, max=1,
+                                             subtype="FACTOR", description="随机化每条风带的弯度、拐弯位置和收拢曲线")
+    gather_direction: bpy.props.EnumProperty(name="路径走向", items=_GATHER_DIRECTIONS, default="MIXED",
+                                             update=update_slash_preview)
+    gather_width_variation: bpy.props.FloatProperty(
+        name="带宽随机", default=0.45, min=0, max=1, subtype="FACTOR", update=update_slash_preview,
+        description="在形状随机的基础上拉开各条带宽的差异，并随机改变最宽的位置",
+    )
+    gather_bake_phase: bpy.props.BoolProperty(
+        name="随机偏移写入 UV", default=True, update=update_slash_preview,
+        description="沿 U 平移每组风带的 UV，同组十字面片共用偏移",
+    )
+    gather_atlas: bpy.props.BoolProperty(
+        name="按风带排布", update=update_slash_preview,
+        description="每组风带分配一个独立的 UV 条带，同组十字面片重叠",
+    )
+    gather_atlas_axis: bpy.props.EnumProperty(name="方向", items=_GATHER_ATLAS_AXES, default="V",
+                                             update=update_slash_preview)
+    gather_atlas_seed: bpy.props.IntProperty(name="UV 种子", min=0, update=update_slash_preview)
+    gather_atlas_spread: bpy.props.FloatProperty(
+        name="UV 错落", default=1.0, min=0, max=2, precision=2, update=update_slash_preview,
+        description="拉大各组沿风带长度方向的起点和长度差；1 保持原有幅度",
+    )
+    gather_atlas_tiles: bpy.props.IntProperty(
+        name="带宽平铺数", default=10, min=1, max=256, update=update_slash_preview,
+        description="匹配材质平铺数：横条用 Y，竖条用 X；每条占一个重复周期",
+    )
+    gather_atlas_stack: bpy.props.BoolProperty(
+        name="叠成一行", update=update_slash_preview,
+        description="所有风带沿宽度方向共享 0–1，保留长度和起点的错落",
+    )
+    gather_keep_material: bpy.props.BoolProperty(
+        name="保存流动材质", default=True, description="确认后保留贴图、淡出和当前相位，播放中则随时间轴继续滚动",
+    )
+    gather_image: bpy.props.PointerProperty(name="流动贴图", type=bpy.types.Image, update=update_gather_image)
+    gather_speed: bpy.props.FloatProperty(name="流速 U/秒", default=0.8, soft_min=-4, soft_max=4)
+    gather_playing: bpy.props.BoolProperty(name="播放流动", options={"SKIP_SAVE"}, update=update_gather_playback)
     ribbon_cross: bpy.props.BoolProperty(update=update_slash_preview, name="十字面片",
                                         description="增加一条沿同一路径、横向与主带垂直的面片")
     allow_rebuild: bpy.props.BoolProperty(name="允许重建并重新铺 UV", options={"SKIP_SAVE"})
@@ -1641,16 +2245,24 @@ class OBJECT_OT_uvfx_slash_finish(bpy.types.Operator):
         target = _slash_session.get("target")
         location = tuple(_slash_session["preview"].location)
         values = {field: getattr(settings, field) for field in _SLASH_FIELDS}
+        flow = _slash_session.get("gather_material") if settings.gather_keep_material else None
+        saved = flow.copy() if flow else None
+        speed, playing = settings.gather_speed, settings.gather_playing
         clear_slash_session()
         active = context.view_layer.objects.active
         if target:
             context.view_layer.objects.active = target
         result = bpy.ops.object.uvfx_slash("EXEC_DEFAULT", edit_existing=target is not None,
                                            allow_rebuild=settings.allow_rebuild, **values)
+        if "FINISHED" in result:
+            if not target:
+                context.object.location = location
+            if saved:
+                save_gather_material(context, context.object, saved, speed, playing)
+        elif saved:
+            bpy.data.materials.remove(saved)
         if target:
             context.view_layer.objects.active = active
-        elif "FINISHED" in result:
-            context.object.location = location
         return result
 
 
@@ -1663,7 +2275,7 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
     style: bpy.props.EnumProperty(name="形状", items=(
         ("ARC", "弧形", ""), ("ELBOW", "L 形", ""), ("STEP", "Z 形折线", ""),
         ("LIGHTNING", "闪电", ""),
-        ("FUNNEL", "漏斗壳", ""), ("HELIX", "螺旋带", ""),
+        ("FUNNEL", "漏斗壳", ""), ("HELIX", "螺旋带", ""), ("GATHER", "聚气", ""),
     ))
     radius: bpy.props.FloatProperty(name="中心线半径", default=1, min=0.001, step=1)
     arc: bpy.props.FloatProperty(name="弧度", subtype="ANGLE", default=math.radians(220),
@@ -1691,6 +2303,18 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
     ribbon_tilt: bpy.props.FloatProperty(name="面片倾斜", subtype="ANGLE",
                                          min=-math.pi / 2, max=math.pi / 2,
                                          description="0° 竖立，±90° 沿半径横铺")
+    gather_count: bpy.props.IntProperty(name="风带组数", default=12, min=1, max=64)
+    gather_variation: bpy.props.FloatProperty(name="形状随机", default=0.8, min=0, max=1, subtype="FACTOR")
+    gather_direction: bpy.props.EnumProperty(name="路径走向", items=_GATHER_DIRECTIONS, default="MIXED")
+    gather_width_variation: bpy.props.FloatProperty(name="带宽随机", default=0.45, min=0, max=1, subtype="FACTOR")
+    gather_bake_phase: bpy.props.BoolProperty(name="随机偏移写入 UV", default=True)
+    gather_keep_material: bpy.props.BoolProperty(name="保存流动材质", default=True)
+    gather_atlas: bpy.props.BoolProperty(name="按风带排布")
+    gather_atlas_axis: bpy.props.EnumProperty(name="方向", items=_GATHER_ATLAS_AXES, default="V")
+    gather_atlas_seed: bpy.props.IntProperty(name="UV 种子", min=0)
+    gather_atlas_spread: bpy.props.FloatProperty(name="UV 错落", default=1.0, min=0, max=2)
+    gather_atlas_tiles: bpy.props.IntProperty(name="带宽平铺数", default=10, min=1, max=256)
+    gather_atlas_stack: bpy.props.BoolProperty(name="叠成一行")
     ribbon_cross: bpy.props.BoolProperty(name="十字面片",
                                         description="增加一条沿同一路径、横向与主带垂直的面片")
     allow_rebuild: bpy.props.BoolProperty(name="允许重建并重新铺 UV", options={"SKIP_SAVE"})
@@ -1713,6 +2337,15 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
             settings.property_unset(field)
             if values and field in values:
                 setattr(settings, field, values[field])
+        if values and values["style"] == "GATHER":
+            if "gather_direction" not in values:
+                settings.gather_direction = "FORWARD"
+            if "gather_width_variation" not in values:
+                settings.gather_width_variation = 0.0
+            if "gather_bake_phase" not in values:
+                settings.gather_bake_phase = False
+            if "gather_atlas_seed" not in values and settings.gather_atlas:
+                settings.gather_atlas_seed = obj.data.get(_GATHER_ATLAS_SEED, settings.seed)
         if values and values["style"] == "FUNNEL" and "funnel_twist" not in values:
             settings.funnel_twist = values["turns"]
         if not values and self.style == "LIGHTNING":
@@ -1726,10 +2359,25 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
             settings.style = self.style
             settings.segments = 24 if self.style == "FUNNEL" else 48
             settings.rows = 8 if self.style == "FUNNEL" else 3
+        if not values and self.style == "GATHER":
+            settings.style = "GATHER"
+            settings.segments = 20
+            settings.rows = 1
+            settings.radius = 2.0
+            settings.arc = math.radians(105)
+            settings.ribbon_width = 0.25
+            settings.height = 0.75
+            settings.ribbon_cross = True
         settings.allow_rebuild = False
+        settings.gather_playing = False
+        saved_material = saved_gather_material(obj) if settings.style == "GATHER" else None
+        if saved_material:
+            settings.gather_image = saved_material.node_tree.nodes["UVFX Gather Image"].image
+            settings.gather_speed = saved_material["uvfx_gather_speed"]
         source = obj.data if obj else None
-        mesh, same_topology = slash_mesh(settings, source, slash_preview_source(obj, source))
-        if obj:
+        uv_name = slash_preview_source(obj, source)
+        mesh, same_topology = slash_mesh(settings, source, uv_name)
+        if obj and settings.style != "GATHER":
             preview = obj.copy()
             preview.data = mesh
             preview.name = f"{obj.name} Preview"
@@ -1745,6 +2393,16 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
         preview.show_in_front = obj is None
         preview.show_wire = obj is None
         _slash_session.update(preview=preview, target=obj, rebuild=source is not None and not same_topology)
+        if settings.style == "GATHER":
+            preview.show_wire = False
+            preview.show_in_front = False
+            attach_gather_preview(mesh, settings, uv_name)
+            if context.area and context.area.type == "VIEW_3D" and context.space_data.shading.type not in {"MATERIAL", "RENDERED"}:
+                context.space_data.shading.type = "MATERIAL"
+            if saved_material:
+                clock = saved_material.node_tree.nodes["UVFX Gather Time"].outputs[0]
+                _slash_session["gather_material"].node_tree.nodes["UVFX Gather Time"].outputs[0].default_value = clock.default_value % 1.0
+            settings.gather_playing = bool(saved_material.get("uvfx_gather_playing", True)) if saved_material else True
         if obj and not obj.hide_get():
             _slash_session.update(view_layer=context.view_layer, selected=obj.select_get())
             obj.hide_set(True)
@@ -1786,24 +2444,39 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
             obj.select_set(True)
             context.view_layer.objects.active = obj
             add_modifier(obj, mesh.uv_layers.active.name, "UV_Effects", "V")
+        if self.style == "GATHER" and self.gather_atlas:
+            modifier = active_effect(context)
+            if modifier:
+                configure_gather_atlas_curve(modifier, mesh[_GATHER_ATLAS_UV])
+                modifier.show_in_editmode = True
         obj["uvfx_slash"] = {field: getattr(self, field) for field in _SLASH_FIELDS}
         return {"FINISHED"}
 
 
 class OBJECT_OT_uvfx_lightning_next(bpy.types.Operator):
     bl_idname = "object.uvfx_lightning_next"
-    bl_label = "换一个闪电"
+    bl_label = "换一个形状"
+
+    uv_layout: bpy.props.BoolProperty(options={"SKIP_SAVE"})
 
     def execute(self, context):
         settings = context.window_manager.uvfx_slash_preview
-        if not _slash_session or settings.style != "LIGHTNING":
+        if not _slash_session or settings.style not in {"LIGHTNING", "GATHER"}:
             return {"CANCELLED"}
-        field = "detail_seed" if settings.lock_main else "seed"
+        if self.uv_layout:
+            if settings.style != "GATHER" or not settings.gather_atlas:
+                return {"CANCELLED"}
+            field = "gather_atlas_seed"
+        else:
+            field = "detail_seed" if settings.style == "LIGHTNING" and settings.lock_main else "seed"
         setattr(settings, field, (getattr(settings, field) + 1) % 2147483648)
         return {"FINISHED"}
 
 
 def effect_mesh_counts(settings):
+    if settings.style == "GATHER":
+        count = settings.gather_count * (2 if settings.ribbon_cross else 1)
+        return tuple(value * count for value in strip_mesh_counts(settings.segments, settings.rows))
     if settings.style == "FUNNEL":
         return strip_mesh_counts(settings.segments, settings.rows, closed=True)
     if settings.style == "HELIX":
@@ -1822,6 +2495,9 @@ def draw_slash_settings(layout, settings):
     tornado = settings.style in _TORNADO_STYLES
     label = _GRID_STYLE_LABELS.get(settings.style, "刀光")
     layout.label(text=("重调" if _slash_session.get("target") else "新建") + label, icon="MESH_DATA")
+    if settings.style == "GATHER":
+        draw_gather_settings(layout, settings)
+        return
     if tornado:
         row = layout.row(align=True)
         row.prop_enum(settings, "style", "FUNNEL")
@@ -1895,6 +2571,60 @@ def draw_slash_settings(layout, settings):
     buttons.operator(OBJECT_OT_uvfx_slash_finish.bl_idname, text="取消", icon="X").apply = False
 
 
+def draw_gather_settings(layout, settings):
+    row = layout.row(align=True)
+    row.prop(settings, "gather_count")
+    row.prop(settings, "gather_variation")
+    layout.prop(settings, "gather_direction")
+    row = layout.row(align=True)
+    row.prop(settings, "seed", text="种子")
+    row.operator(OBJECT_OT_uvfx_lightning_next.bl_idname, text="换一个")
+    row = layout.row(align=True)
+    row.prop(settings, "radius", text="外圈半径")
+    row.prop(settings, "arc", text="收拢弯度")
+    row.prop(settings, "height", text="高度散布")
+    row = layout.row(align=True)
+    row.prop(settings, "ribbon_width")
+    row.prop(settings, "gather_width_variation")
+    row = layout.row(align=True)
+    row.prop(settings, "segments", text="路径分段")
+    row.prop(settings, "rows")
+    row.prop(settings, "ribbon_cross")
+
+    flow = layout.box()
+    flow.prop(settings, "gather_atlas")
+    if settings.gather_atlas:
+        flow.row(align=True).prop(settings, "gather_atlas_axis", expand=True)
+        row = flow.row(align=True)
+        row.prop(settings, "gather_atlas_stack")
+        tiles = row.row(align=True)
+        tiles.enabled = not settings.gather_atlas_stack
+        tiles.prop(settings, "gather_atlas_tiles")
+        row = flow.row(align=True)
+        row.prop(settings, "gather_atlas_seed")
+        row.operator(OBJECT_OT_uvfx_lightning_next.bl_idname, text="换排布").uv_layout = True
+        flow.prop(settings, "gather_atlas_spread", slider=True)
+    else:
+        flow.prop(settings, "gather_bake_phase")
+    flow.label(text="UV 流动预览", icon="IMAGE_DATA")
+    flow.prop(settings, "gather_image", text="贴图")
+    row = flow.row(align=True)
+    row.prop(settings, "gather_speed")
+    row.prop(settings, "gather_playing", text="暂停" if settings.gather_playing else "播放",
+             icon="PAUSE" if settings.gather_playing else "PLAY", toggle=True)
+    row.operator(OBJECT_OT_uvfx_gather_reset.bl_idname, text="归零")
+    flow.prop(settings, "gather_keep_material")
+    flow.label(text="正值向中心流动，保存后可在时间轴播放")
+
+    draw_uvfx_mesh_stats(layout, *effect_mesh_counts(settings))
+    if _slash_session.get("rebuild"):
+        layout.label(text="拓扑变化会重新铺 UV，且不转移顶点色", icon="ERROR")
+        layout.prop(settings, "allow_rebuild")
+    buttons = layout.row(align=True)
+    buttons.operator(OBJECT_OT_uvfx_slash_finish.bl_idname, text="确认", icon="CHECKMARK").apply = True
+    buttons.operator(OBJECT_OT_uvfx_slash_finish.bl_idname, text="取消", icon="X").apply = False
+
+
 class VIEW3D_PT_uvfx_mesh(bpy.types.Panel):
     bl_label = "特效网格"
     bl_space_type = "VIEW_3D"
@@ -1926,6 +2656,11 @@ class VIEW3D_PT_uvfx_mesh(bpy.types.Panel):
         tornado = slash.operator(OBJECT_OT_uvfx_slash.bl_idname, text="新建龙卷", icon="ADD")
         tornado.edit_existing = False
         tornado.style = "FUNNEL"
+        gather = layout.row(align=True)
+        gather.operator_context = "INVOKE_DEFAULT"
+        create_gather = gather.operator(OBJECT_OT_uvfx_slash.bl_idname, text="新建聚气", icon="ADD")
+        create_gather.style = "GATHER"
+        create_gather.edit_existing = False
         if context.object and context.object.get("uvfx_slash"):
             label = "重调" + _GRID_STYLE_LABELS.get(context.object["uvfx_slash"]["style"], "刀光")
             slash.operator(OBJECT_OT_uvfx_slash.bl_idname, text=label).edit_existing = True
@@ -2489,6 +3224,7 @@ class VIEW3D_PT_uvfx_face_uv(bpy.types.Panel):
 
 
 CLASSES = (UVFX_PG_slash_preview, OBJECT_OT_uvfx_slash_finish, OBJECT_OT_uvfx_lightning_next,
+           OBJECT_OT_uvfx_gather_reset,
            OBJECT_OT_uv_effects_add, OBJECT_OT_uv_effects_demo, OBJECT_OT_uv_effects_reset,
            OBJECT_OT_uv_effects_texture, OBJECT_OT_uv_effects_rotate, OBJECT_OT_uvfx_mesh, OBJECT_OT_uvfx_slash,
            OBJECT_OT_uvfx_face_uv, OBJECT_OT_uvfx_restore_face_uv,
