@@ -1,7 +1,7 @@
 bl_info = {
     "name": "UV Effects Modifier",
     "author": "nnk",
-    "version": (0, 4, 57),
+    "version": (0, 4, 58),
     "blender": (5, 3, 0),
     "location": "Object > UV Effects",
     "category": "Object",
@@ -3788,6 +3788,15 @@ _UPDATE_MAX_BYTES = 2 * 1024 * 1024
 _update_job = None
 
 
+def uvfx_update_block_message():
+    if _slash_session:
+        return "请先确认或取消当前特效预览，再检查更新"
+    wm = bpy.context.window_manager
+    if wm is not None and any(window.modal_operators for window in wm.windows):
+        return "请先完成当前正在进行的操作，再检查更新"
+    return None
+
+
 def download_uvfx_update():
     import os
     import subprocess
@@ -3905,9 +3914,16 @@ def finish_uvfx_update():
     except Empty:
         return 0.2
     wm = bpy.context.window_manager
-    if _slash_session or any(window.modal_operators for window in wm.windows):
-        _update_job.put((source, error))
-        return 0.25
+    blocked = uvfx_update_block_message()
+    if blocked:
+        _update_job = None
+        uvfx_update_popup(blocked, "INFO")
+        if wm is not None:
+            for window in wm.windows:
+                for area in window.screen.areas:
+                    if area.type == "VIEW_3D":
+                        area.tag_redraw()
+        return None
 
     _update_job = None
     try:
@@ -3933,7 +3949,7 @@ def finish_uvfx_update():
 class OBJECT_OT_uvfx_update(bpy.types.Operator):
     bl_idname = "object.uvfx_update"
     bl_label = "检查更新"
-    bl_description = "从 GitHub 下载比本地新的插件版本，并重新加载 UV Effects"
+    bl_description = "从 GitHub 下载比本地新的插件版本，并重新加载 UV Effects（请先结束特效预览）"
 
     def execute(self, context):
         import addon_utils
@@ -3945,6 +3961,11 @@ class OBJECT_OT_uvfx_update(bpy.types.Operator):
             return {"CANCELLED"}
         if not addon_utils.check(__name__)[1]:
             self.report({"WARNING"}, "请先在 Blender 插件设置中启用 UV Effects")
+            return {"CANCELLED"}
+        blocked = uvfx_update_block_message()
+        if blocked:
+            self.report({"WARNING"}, blocked)
+            uvfx_update_popup(blocked, "INFO")
             return {"CANCELLED"}
         queue = Queue()
 
