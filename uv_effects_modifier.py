@@ -1,12 +1,13 @@
 bl_info = {
     "name": "UV Effects Modifier",
     "author": "nnk",
-    "version": (0, 4, 56),
+    "version": (0, 4, 57),
     "blender": (5, 3, 0),
     "location": "Object > UV Effects",
     "category": "Object",
 }
 
+import json
 import math
 
 import bpy
@@ -1342,7 +1343,7 @@ def draw_uv_seams():
     batch.draw(shader)
 
 
-_SLASH_FIELDS = ("style", "radius", "arc", "length", "rise", "segments", "rows",
+_SLASH_FIELDS = ("style", "arc_custom", "arc_offsets", "arc_path", "radius", "arc", "length", "rise", "segments", "rows",
                  "head_width", "middle_width", "tail_width", "thickness", "jaggedness", "seed",
                  "detail_seed", "main_bends", "lock_main", "height", "base_radius", "waist_radius",
                  "top_radius", "turns", "funnel_twist", "ribbon_width", "ribbon_tilt", "ribbon_cross",
@@ -1388,6 +1389,108 @@ def lightning_points(settings):
             for position, height in points]
 
 
+def slash_values(settings):
+    values = {field: getattr(settings, field) for field in _SLASH_FIELDS}
+    values["arc_offsets"] = tuple(settings.arc_offsets)
+    return values
+
+
+def arc_radius(settings, progress):
+    if not settings.arc_custom:
+        return settings.radius
+    # Shape-preserving cubic interpolation. Flat sections stay flat.
+    values = settings.arc_offsets
+    x = progress * 4
+    i = min(int(x), 3)
+    t = x - i
+
+    def slope(j):
+        if j == 0 or j == 4:
+            return 0.0
+        a = values[j] - values[j - 1]
+        b = values[j + 1] - values[j]
+        return 2 * a * b / (a + b) if a * b > 0 else 0.0
+
+    offset = values[i] + (values[i + 1] - values[i]) * t * t * (3 - 2 * t)
+    offset += t * (1 - t) * ((1 - t) * slope(i) - t * slope(i + 1))
+    return settings.radius * (1 + offset / 100)
+
+
+def arc_knots(settings):
+    """Local XYZ coordinates in units of radius, grouped as left, anchor, right."""
+    from mathutils import Vector
+
+    if settings.arc_path:
+        path = json.loads(settings.arc_path)
+        return [[Vector(v).to_3d() for v in knot] for knot in (path["knots"] if isinstance(path, dict) else path)]
+    knots = []
+    for i in range(5):
+        angle = settings.arc * (i / 4 - 0.5)
+        center = Vector((math.cos(angle), math.sin(angle))) * (1 + settings.arc_offsets[i] / 100)
+        handle = Vector((-center.y, center.x)) * (4 / 3 * math.tan(settings.arc / 16))
+        knots.append([v.to_3d() for v in (center - handle, center, center + handle)])
+    return knots
+
+
+def arc_samples(knots, steps):
+    from mathutils.geometry import interpolate_bezier
+
+    points = [knots[0][1]]
+    for (_, a, b), (c, d, _) in zip(knots, knots[1:]):
+        points.extend(interpolate_bezier(a, b, c, d, steps + 1)[1:])
+    return points
+
+
+def spline_stations(settings):
+    from mathutils import Vector
+
+    # Equal distances keep the texture and width profile independent of knot spacing.
+    knots = arc_knots(settings)
+    points = arc_samples(knots, max(32, 4 * settings.segments // (len(knots) - 1)))
+    lengths = [0.0]
+    for a, b in zip(points, points[1:]):
+        lengths.append(lengths[-1] + (b - a).length)
+    j = 1
+    centers = []
+    for i in range(settings.segments + 1):
+        distance = lengths[-1] * i / settings.segments
+        while j < len(points) - 1 and distance > lengths[j]:
+            j += 1
+        t = (distance - lengths[j - 1]) / max(lengths[j] - lengths[j - 1], 1e-12)
+        centers.append(points[j - 1].lerp(points[j], t) * settings.radius)
+    previous_tangent = None
+    side = None
+    for i, center in enumerate(centers):
+        if i == 0:
+            tangent = knots[0][2] - knots[0][1]
+        elif i == settings.segments:
+            tangent = knots[-1][1] - knots[-1][0]
+        else:
+            tangent = centers[i + 1] - centers[i - 1]
+        if tangent.length < 1e-8:
+            tangent = centers[min(i + 1, settings.segments)] - centers[max(0, i - 1)]
+        tangent.normalize()
+        if not tangent.length_squared:
+            yield center, Vector((0, 0, 0)), i / settings.segments
+            continue
+        # Parallel transport avoids a flip when the tangent passes through vertical.
+        if previous_tangent is None:
+            side = Vector((-tangent.y, tangent.x, 0))
+            if side.length < 1e-5:
+                side = Vector((0, 1, 0))
+        elif previous_tangent.dot(tangent) > -0.999999:
+            side = previous_tangent.rotation_difference(tangent) @ side
+        side = (side - tangent * tangent.dot(side)).normalized()
+        previous_tangent = tangent
+        yield center, side, i / settings.segments
+
+
+def slash_width(settings, progress):
+    if progress < 0.5:
+        return settings.head_width + (settings.middle_width - settings.head_width) * 2 * progress
+    return settings.middle_width + (settings.tail_width - settings.middle_width) * (2 * progress - 1)
+
+
 def slash_stations(settings):
     from mathutils import Vector
 
@@ -1401,11 +1504,14 @@ def slash_stations(settings):
         return
 
     if settings.style == "ARC":
+        if settings.arc_custom and settings.arc_path:
+            yield from spline_stations(settings)
+            return
         for index in range(settings.segments + 1):
             progress = index / settings.segments
             angle = settings.arc * (progress - 0.5)
             radial = Vector((math.cos(angle), math.sin(angle)))
-            yield radial * settings.radius, -radial, progress
+            yield radial * arc_radius(settings, progress), -radial, progress
         return
 
     half_length = settings.length / 2
@@ -1835,14 +1941,21 @@ def slash_geometry(settings):
     vertices, faces, coords = [], [], []
     stations = list(slash_stations(settings))
     stride = settings.rows + 1
-    for center, side, progress in stations:
-        if progress < 0.5:
-            width = settings.head_width + (settings.middle_width - settings.head_width) * 2 * progress
-        else:
-            width = settings.middle_width + (settings.tail_width - settings.middle_width) * (2 * progress - 1)
+    back = []
+    for index, (center, side, progress) in enumerate(stations):
+        width = slash_width(settings, progress)
+        if len(center) == 3 and settings.thickness > 0:
+            tangent = stations[min(index + 1, settings.segments)][0] - stations[max(index - 1, 0)][0]
+            offset = tangent.cross(side).normalized() * (settings.thickness / 2)
         for row in range(stride):
             point = center + side * (width * (row / settings.rows - 0.5))
-            vertices.append((point.x, point.y, settings.thickness / 2))
+            if len(point) == 2:
+                vertices.append((point.x, point.y, settings.thickness / 2))
+            elif settings.thickness > 0:
+                vertices.append(tuple(point + offset))
+                back.append(tuple(point - offset))
+            else:
+                vertices.append(tuple(point))
 
     for column in range(settings.segments):
         for row in range(settings.rows):
@@ -1854,7 +1967,7 @@ def slash_geometry(settings):
 
     if settings.thickness > 0:
         count = len(vertices)
-        vertices.extend([(x, y, -z) for x, y, z in vertices])
+        vertices.extend(back or [(x, y, -z) for x, y, z in vertices])
         front_faces = faces.copy()
         front_uvs = coords.copy()
         for index, face in enumerate(front_faces):
@@ -2141,6 +2254,36 @@ def rebuild_slash_preview(settings, context):
     original = _slash_session.get("target")
     source = original.data if original else None
     previous = preview.data
+    if "curve" in _slash_session:
+        _native_sessions[_slash_session["curve"].session_uid]["values"] = slash_values(settings)
+        # Blender can restore an older object-mode snapshot when undo crosses Tab.
+        # Keep its Mesh ID alive for the entire native edit session, even on resize.
+        vertices, faces, coords = slash_geometry(settings)
+
+        def matches(mesh):
+            return (len(mesh.vertices) == len(vertices) and len(mesh.polygons) == len(faces)
+                    and tuple(mesh.polygons[0].vertices) == faces[0])
+
+        changed = not matches(previous)
+        if changed:
+            previous.clear_geometry()
+            previous.from_pydata(vertices, [], faces)
+        else:
+            previous.vertices.foreach_set("co", [v for xyz in vertices for v in xyz])
+        _slash_session["rebuild"] = source is not None and not matches(source)
+        uv_name = slash_preview_source(original, source)
+        layer = previous.uv_layers.get(uv_name)
+        if not layer:
+            layer = previous.uv_layers.new(name=uv_name)
+            changed = True
+        if source is None or _slash_session["rebuild"] or not source.uv_layers.get(uv_name):
+            layer.uv.foreach_set("vector", [v for uv in coords for v in uv])
+        elif changed:
+            buf = [0.0] * (len(coords) * 2)
+            source.uv_layers[uv_name].uv.foreach_get("vector", buf)
+            layer.uv.foreach_set("vector", buf)
+        previous.update()
+        return
     if settings.style == "LIGHTNING":
         topology = (settings.segments, settings.rows, settings.thickness > 0)
         if _slash_session.get("lightning_topology") == topology:
@@ -2176,6 +2319,11 @@ def slash_invalid_width(settings):
     if settings.style in {"LIGHTNING", "FUNNEL", "GATHER"}:
         return False
     if settings.style == "ARC":
+        if settings.arc_custom and settings.arc_path:
+            return any(side.length_squared < 1e-10 for _, side, _ in spline_stations(settings))
+        if settings.arc_custom:
+            return any(slash_width(settings, t) >= 2 * arc_radius(settings, t)
+                       for t in (i / settings.segments for i in range(settings.segments + 1)))
         limit = 2 * settings.radius
     else:
         limit = min(settings.length / (2 if settings.style == "STEP" else 1), settings.rise)
@@ -2183,6 +2331,7 @@ def slash_invalid_width(settings):
 
 
 def clear_slash_session(*args):
+    close_native_arc()
     if bpy.app.timers.is_registered(flush_slash_preview):
         bpy.app.timers.unregister(flush_slash_preview)
     if bpy.app.timers.is_registered(tick_gather_preview):
@@ -2211,7 +2360,65 @@ def clear_slash_session(*args):
         bpy.data.materials.remove(material)
 
 
+def update_arc_z(settings, context):
+    curve = _slash_session.get("curve")
+    if curve is not None:
+        configure_arc_z(curve, settings)
+
+
+def configure_arc_z(curve, settings):
+    # Blender's 2D mode projects every point onto Z=0. Only use it for flat paths.
+    _slash_session.pop("locked_z", None)
+    data = curve.data
+    if settings.free_arc_z:
+        if data.dimensions != "3D":
+            data.dimensions = "3D"
+        return
+    if len(data.splines) != 1:
+        return
+    points = data.splines[0].bezier_points
+    heights = [(p.handle_left.z, p.co.z, p.handle_right.z) for p in points]
+    if any(any(triple) for triple in heights):
+        _slash_session["locked_z"] = heights
+    elif data.dimensions != "2D":
+        data.dimensions = "2D"
+        data.fill_mode = "NONE"
+
+
+def constrain_arc_z(curve, settings):
+    if settings.free_arc_z:
+        if curve.data.dimensions != "3D":
+            configure_arc_z(curve, settings)
+        return
+    if curve.data.dimensions == "2D" or len(curve.data.splines) != 1:
+        return
+    points = curve.data.splines[0].bezier_points
+    heights = _slash_session.get("locked_z")
+    if heights is None or len(heights) != len(points):
+        # Native subdivision, deletion and extrusion change the point mapping.
+        configure_arc_z(curve, settings)
+        return
+    changed = False
+    for p, (left, center, right) in zip(points, heights):
+        if p.co.z != center:
+            p.co.z = center
+            changed = True
+        if p.handle_left.z != left:
+            p.handle_left.z = left
+            changed = True
+        if p.handle_right.z != right:
+            p.handle_right.z = right
+            changed = True
+    if changed:
+        curve.data.update_tag()
+
+
 class UVFX_PG_slash_preview(bpy.types.PropertyGroup):
+    free_arc_z: bpy.props.BoolProperty(
+        name="允许编辑 Z", default=False, update=update_arc_z,
+        description="开启后可沿刀光本地 Z 轴移动控制点和手柄，关闭后保持当前高度",
+    )
+    highlight_arc: bpy.props.BoolProperty(name="高亮样条线", default=True)
     style: bpy.props.EnumProperty(update=update_slash_preview, name="形状", items=(
         ("ARC", "弧形", ""), ("ELBOW", "L 形", ""), ("STEP", "Z 形折线", ""),
         ("LIGHTNING", "闪电", ""),
@@ -2220,6 +2427,12 @@ class UVFX_PG_slash_preview(bpy.types.PropertyGroup):
     radius: bpy.props.FloatProperty(update=update_slash_preview, name="中心线半径", default=1, min=0.001, step=1)
     arc: bpy.props.FloatProperty(update=update_slash_preview, name="弧度", subtype="ANGLE", default=math.radians(220),
                                  min=0.001, max=math.radians(359))
+    arc_custom: bpy.props.BoolProperty(update=update_slash_preview, name="贝塞尔曲线")
+    arc_path: bpy.props.StringProperty(update=update_slash_preview, options={"HIDDEN"})
+    arc_offsets: bpy.props.FloatVectorProperty(
+        update=update_slash_preview, name="半径偏移 (%)", size=5, min=-95, max=300,
+        description="相对中心线半径的百分比，负值向内收，正值向外扩", precision=1, step=50,
+    )
     length: bpy.props.FloatProperty(update=update_slash_preview, name="横向长度", default=2, min=0.001, step=1)
     rise: bpy.props.FloatProperty(update=update_slash_preview, name="纵向高度", default=1, min=0.001, step=1)
     segments: bpy.props.IntProperty(update=update_slash_preview, name="长度分段", default=40, min=3, max=256)
@@ -2290,15 +2503,256 @@ class UVFX_PG_slash_preview(bpy.types.PropertyGroup):
     allow_rebuild: bpy.props.BoolProperty(name="允许重建并重新铺 UV", options={"SKIP_SAVE"})
 
 
+def draw_arc_highlight():
+    context = bpy.context
+    curve = _slash_session.get("curve")
+    if curve is None or context.mode != "EDIT_CURVE" or not context.space_data.overlay.show_overlays:
+        return
+    try:
+        if curve != context.edit_object or not context.window_manager.uvfx_slash_preview.highlight_arc:
+            return
+        splines = curve.data.splines
+        if len(splines) != 1 or splines[0].use_cyclic_u:
+            return
+        knots = [(p.handle_left.copy(), p.co.copy(), p.handle_right.copy()) for p in splines[0].bezier_points]
+        world = curve.matrix_world.copy()
+    except ReferenceError:
+        # An undo across edit mode can invalidate the old curve before the next redraw.
+        return
+    if len(knots) < 2:
+        return
+
+    import gpu
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    from gpu_extras.batch import batch_for_shader
+
+    scale = context.preferences.system.ui_scale
+    region, view = context.region, context.region_data
+    steps = 32
+    points = [location_3d_to_region_2d(region, view, world @ v) for v in arc_samples(knots, steps)]
+    lines = []
+    # Leave a small screen-space gap for Blender's native selection dots.
+    for start in range(0, len(points) - 1, steps):
+        first, last = points[start], points[start + steps]
+        for i in range(start, start + steps):
+            a, b = points[i], points[i + 1]
+            if a is None or b is None:
+                continue
+            direction = (b - a).normalized()
+            if first is not None:
+                a = a + direction * max(0, 4 * scale - (a - first).length)
+            if last is not None:
+                b = b - direction * max(0, 4 * scale - (b - last).length)
+            if (b - a).dot(direction) > 0:
+                lines.extend((a, b))
+    if not lines:
+        return
+    shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+    batch = batch_for_shader(shader, "LINES", {"pos": lines})
+    shader.bind()
+    shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
+    for width, color in ((4.5, (0.01, 0.06, 0.09, 1)), (2.5, (0.04, 0.92, 1, 1))):
+        shader.uniform_float("lineWidth", width * scale)
+        shader.uniform_float("color", color)
+        batch.draw(shader)
+
+
+def read_native_arc(curve, radius):
+    splines = curve.data.splines
+    if len(splines) != 1:
+        return None
+    spline = splines[0]
+    points = spline.bezier_points
+    if spline.use_cyclic_u or len(points) < 2:
+        return None
+    return json.dumps({
+        "knots": [[tuple(v / radius) for v in (p.handle_left, p.co, p.handle_right)] for p in points],
+        "types": [(p.handle_left_type, p.handle_right_type) for p in points],
+    })
+
+
+def sync_native_arc():
+    curve = _slash_session.get("curve")
+    if curve is None:
+        return False
+    s = bpy.context.window_manager.uvfx_slash_preview
+    constrain_arc_z(curve, s)
+    path = read_native_arc(curve, s.radius)
+    if path and path != _slash_session.get("last_path"):
+        _slash_session["last_path"] = path
+        s.arc_path = path
+    if _slash_session.get("invalid") != (path is None):
+        _slash_session["invalid"] = path is None
+        for area in bpy.context.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+    return bool(path)
+
+
+def tick_native_arc():
+    if "curve" not in _slash_session:
+        return None
+    try:
+        if _slash_session.pop("enter_edit", False):
+            # Push outside the invoking operator so Blender records a separate edit-mode baseline.
+            if bpy.context.object == _slash_session["curve"] and bpy.context.mode == "OBJECT":
+                bpy.ops.ed.undo_push(message="刀光中心线")
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.ed.undo_push(message="开始编辑刀光")
+        sync_native_arc()
+    except ReferenceError:
+        clear_slash_session()
+        return None
+    return 0.033
+
+
+def close_native_arc():
+    if bpy.app.timers.is_registered(tick_native_arc):
+        bpy.app.timers.unregister(tick_native_arc)
+    curve = _slash_session.pop("curve", None)
+    if curve is None:
+        return
+    try:
+        if curve.mode == "EDIT" and bpy.context.object == curve:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        data = curve.data
+        bpy.data.objects.remove(curve, do_unlink=True)
+        if not data.users:
+            bpy.data.curves.remove(data)
+    except ReferenceError:
+        pass
+    _slash_session.pop("invalid", None)
+    _slash_session.pop("last_path", None)
+    active = _slash_session.pop("previous_active", None)
+    if active and active in bpy.context.view_layer.objects:
+        bpy.context.view_layer.objects.active = bpy.context.view_layer.objects[active]
+    for obj in _slash_session.pop("previous_selection", []):
+        if obj in bpy.context.view_layer.objects:
+            bpy.context.view_layer.objects[obj].select_set(True)
+
+
+class OBJECT_OT_uvfx_arc_edit(bpy.types.Operator):
+    bl_idname = "object.uvfx_arc_edit"
+    bl_label = "编辑刀光样条线"
+    bl_description = "在 Blender 曲线编辑模式中调整刀光中心线"
+    bl_options = {"UNDO"}
+
+    def execute(self, context):
+        s = context.window_manager.uvfx_slash_preview
+        if not _slash_session or s.style != "ARC" or context.mode != "OBJECT":
+            return {"CANCELLED"}
+        curve = _slash_session.get("curve")
+        if curve is None:
+            preview = _slash_session["preview"]
+            data = bpy.data.curves.new("UVFX Path", "CURVE")
+            data.dimensions = "3D"
+            data.resolution_u = 24
+            spline = data.splines.new("BEZIER")
+            s.arc_custom = True
+            knots = arc_knots(s)
+            saved = json.loads(s.arc_path) if s.arc_path else []
+            types = saved.get("types") if isinstance(saved, dict) else None
+            spline.bezier_points.add(len(knots) - 1)
+            for i, (p, knot) in enumerate(zip(spline.bezier_points, knots)):
+                p.handle_left_type = p.handle_right_type = "FREE"
+                p.handle_left, p.co, p.handle_right = [(v * s.radius).to_3d() for v in knot]
+                p.select_control_point = p.select_left_handle = p.select_right_handle = False
+            for i, p in enumerate(spline.bezier_points):
+                left, right = types[i] if types else ("ALIGNED", "ALIGNED")
+                if not types and (p.handle_left - p.co).cross(p.handle_right - p.co).length > 1e-6:
+                    left = right = "FREE"
+                p.handle_left_type, p.handle_right_type = left, right
+            curve = bpy.data.objects.new("刀光中心线", data)
+            context.collection.objects.link(curve)
+            configure_arc_z(curve, s)
+            curve.matrix_world = preview.matrix_world
+            curve.show_in_front = True
+            curve.hide_render = True
+            preview.show_in_front = False
+            _slash_session.update(curve=curve, previous_active=context.object.name if context.object else None,
+                                  previous_selection=[o.name for o in context.selected_objects])
+        for obj in context.selected_objects:
+            obj.select_set(False)
+        curve.select_set(True)
+        context.view_layer.objects.active = curve
+        target = _slash_session.get("target")
+        preview = _slash_session["preview"]
+        if len(_native_sessions) >= 64:
+            _native_sessions.pop(next(iter(_native_sessions)))
+        _native_sessions[curve.session_uid] = dict(
+            name=curve.name, mesh=preview.name, preview_uid=preview.session_uid,
+            target_name=target.name if target else None, values=slash_values(s),
+            previous_active=_slash_session["previous_active"],
+            previous_selection=_slash_session["previous_selection"],
+            selected=_slash_session.get("selected", False),
+        )
+        _slash_session["enter_edit"] = True
+        if not bpy.app.timers.is_registered(tick_native_arc):
+            bpy.app.timers.register(tick_native_arc)
+        return {"FINISHED"}
+
+
+# Object-mode undo can replace RNA wrappers. Only reconnect helpers created
+# by this editor in this file, never arbitrary objects with a matching name.
+_native_sessions = {}
+
+
+def native_history_changed(*args):
+    if not _native_sessions or (_slash_session and "curve" not in _slash_session):
+        return
+    try:
+        if "curve" in _slash_session:
+            if _slash_session["curve"].data is None or _slash_session["preview"].data is None:
+                return
+            _slash_session.pop("last_path", None)
+            return
+    except ReferenceError:
+        _slash_session.clear()
+    for uid, session in reversed(_native_sessions.items()):
+        curve = bpy.data.objects.get(session["name"])
+        if not curve or curve.session_uid != uid:
+            continue
+        preview = bpy.data.objects.get(session["mesh"])
+        target = bpy.data.objects.get(session["target_name"]) if session["target_name"] else None
+        if not preview or preview.session_uid != session["preview_uid"]:
+            continue
+        s = bpy.context.window_manager.uvfx_slash_preview
+        for field, value in session["values"].items():
+            setattr(s, field, value)
+        _slash_session.update(curve=curve, preview=preview, target=target,
+                              previous_active=session["previous_active"],
+                              previous_selection=session["previous_selection"],
+                              view_layer=bpy.context.view_layer, selected=session["selected"])
+        if not bpy.app.timers.is_registered(tick_native_arc):
+            bpy.app.timers.register(tick_native_arc)
+        break
+
+
+def forget_native_history(*args):
+    _native_sessions.clear()
+
+
+def slash_before_undo(*args):
+    if "curve" not in _slash_session:
+        clear_slash_session()
+
+
 class OBJECT_OT_uvfx_slash_finish(bpy.types.Operator):
     bl_idname = "object.uvfx_slash_finish"
     bl_label = "结束刀光预览"
+    bl_options = {"UNDO"}
 
     apply: bpy.props.BoolProperty(options={"SKIP_SAVE"})
 
     def execute(self, context):
         if not _slash_session:
             return {"CANCELLED"}
+        if "curve" in _slash_session:
+            if self.apply and not sync_native_arc():
+                self.report({"WARNING"}, "请保留一条开放贝塞尔曲线，至少两个点")
+                return {"CANCELLED"}
+            if context.mode == "EDIT_CURVE" and context.object == _slash_session["curve"]:
+                bpy.ops.object.mode_set(mode="OBJECT")
         if not self.apply:
             clear_slash_session()
             return {"FINISHED"}
@@ -2317,7 +2771,7 @@ class OBJECT_OT_uvfx_slash_finish(bpy.types.Operator):
             return {"CANCELLED"}
         target = _slash_session.get("target")
         location = tuple(_slash_session["preview"].location)
-        values = {field: getattr(settings, field) for field in _SLASH_FIELDS}
+        values = slash_values(settings)
         flow = _slash_session.get("gather_material") if settings.gather_keep_material else None
         saved = flow.copy() if flow else None
         speed, playing = settings.gather_speed, settings.gather_playing
@@ -2353,6 +2807,12 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
     radius: bpy.props.FloatProperty(name="中心线半径", default=1, min=0.001, step=1)
     arc: bpy.props.FloatProperty(name="弧度", subtype="ANGLE", default=math.radians(220),
                                  min=0.001, max=math.radians(359))
+    arc_custom: bpy.props.BoolProperty(name="贝塞尔曲线")
+    arc_path: bpy.props.StringProperty(options={"HIDDEN"})
+    arc_offsets: bpy.props.FloatVectorProperty(
+        name="半径偏移 (%)", size=5, min=-95, max=300,
+        description="相对中心线半径的百分比，负值向内收，正值向外扩", precision=1, step=50,
+    )
     length: bpy.props.FloatProperty(name="横向长度", default=2, min=0.001, step=1)
     rise: bpy.props.FloatProperty(name="纵向高度", default=1, min=0.001, step=1)
     segments: bpy.props.IntProperty(name="长度分段", default=40, min=3, max=256)
@@ -2406,6 +2866,7 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
             self.report({"WARNING"}, "请选择没有形态键的刀光网格")
             return {"CANCELLED"}
         settings = context.window_manager.uvfx_slash_preview
+        settings.property_unset("free_arc_z")
         for field in _SLASH_FIELDS:
             settings.property_unset(field)
             if values and field in values:
@@ -2421,6 +2882,8 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
                 settings.gather_atlas_seed = obj.data.get(_GATHER_ATLAS_SEED, settings.seed)
         if values and values["style"] == "FUNNEL" and "funnel_twist" not in values:
             settings.funnel_twist = values["turns"]
+        if not values and self.style == "ARC":
+            settings.arc_custom = True
         if not values and self.style == "LIGHTNING":
             settings.style = "LIGHTNING"
             settings.segments = 12
@@ -2522,7 +2985,7 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
             if modifier:
                 configure_gather_atlas_curve(modifier, mesh[_GATHER_ATLAS_UV])
                 modifier.show_in_editmode = True
-        obj["uvfx_slash"] = {field: getattr(self, field) for field in _SLASH_FIELDS}
+        obj["uvfx_slash"] = slash_values(self)
         return {"FINISHED"}
 
 
@@ -2594,15 +3057,30 @@ def draw_slash_settings(layout, settings):
         layout.label(text="U：绕圈 · V：底 → 顶" if settings.style == "FUNNEL" else "U：沿螺旋上升 · V：横跨带宽")
     elif not lightning:
         row = layout.row(align=True)
+        row.enabled = "curve" not in _slash_session
         for style in ("ARC", "ELBOW", "STEP"):
             row.prop_enum(settings, "style", style)
     if not tornado:
         row = layout.row(align=True)
+        row.enabled = "curve" not in _slash_session
         dimensions = ("length", "jaggedness") if lightning else (
             ("radius", "arc") if settings.style == "ARC" else ("length", "rise")
         )
         for field in dimensions:
-            row.prop(settings, field)
+            if field != "arc" or not (settings.arc_custom and settings.arc_path):
+                row.prop(settings, field)
+        if settings.style == "ARC":
+            layout.prop(settings, "free_arc_z")
+            if _slash_session.get("curve"):
+                if bpy.context.mode == "OBJECT":
+                    layout.operator("object.uvfx_arc_edit", text="继续编辑样条线", icon="CURVE_BEZCURVE")
+                else:
+                    layout.prop(settings, "highlight_arc")
+                    layout.label(text="G 移动 · V 手柄 · E 挤出 · Ctrl Z 撤销")
+                if _slash_session.get("invalid"):
+                    layout.label(text="请保留一条开放贝塞尔曲线，至少两个点", icon="ERROR")
+            else:
+                layout.operator("object.uvfx_arc_edit", text="编辑样条线", icon="CURVE_BEZCURVE")
         if lightning:
             variation = layout.box()
             row = variation.row(align=True)
@@ -2631,6 +3109,8 @@ def draw_slash_settings(layout, settings):
         layout.prop(settings, "thickness")
     if slash_invalid_width(settings):
         message = "带宽需小于每圈升高量（高度 ÷ 圈数）" if tornado else "宽度过大：请缩窄或增大路径尺寸"
+        if settings.style == "ARC" and settings.arc_custom and settings.arc_path:
+            message = "曲线方向无效，请拉开重叠的控制点"
         layout.label(text=message, icon="ERROR")
     else:
         draw_uvfx_mesh_stats(layout, *effect_mesh_counts(settings))
@@ -2765,6 +3245,7 @@ class VIEW3D_PT_uvfx_vertex_color(bpy.types.Panel):
 
 
 _seam_handle = None
+_arc_handle = None
 
 
 def face_uv_topology(editable):
@@ -3479,7 +3960,7 @@ class OBJECT_OT_uvfx_update(bpy.types.Operator):
         return {"FINISHED"}
 
 
-CLASSES = (OBJECT_OT_uvfx_update, UVFX_PG_slash_preview, OBJECT_OT_uvfx_slash_finish, OBJECT_OT_uvfx_lightning_next,
+CLASSES = (OBJECT_OT_uvfx_arc_edit, OBJECT_OT_uvfx_update, UVFX_PG_slash_preview, OBJECT_OT_uvfx_slash_finish, OBJECT_OT_uvfx_lightning_next,
            OBJECT_OT_uvfx_gather_reset,
            OBJECT_OT_uv_effects_add, OBJECT_OT_uv_effects_demo, OBJECT_OT_uv_effects_axis, OBJECT_OT_uv_effects_reset,
            OBJECT_OT_uv_effects_texture, OBJECT_OT_uv_effects_rotate, OBJECT_OT_uvfx_mesh, OBJECT_OT_uvfx_slash,
@@ -3492,7 +3973,7 @@ _uvfx_transform_keys = []
 
 
 def register():
-    global _preview_handle, _seam_handle
+    global _preview_handle, _seam_handle, _arc_handle
     bpy.types.WindowManager.uvfx_vertex_alpha = bpy.props.BoolProperty(
         name="顶点 Alpha 预览", update=update_texture_transform
     )
@@ -3548,7 +4029,10 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.uvfx_slash_preview = bpy.props.PointerProperty(type=UVFX_PG_slash_preview)
-    bpy.app.handlers.undo_pre.append(clear_slash_session)
+    bpy.app.handlers.undo_pre.append(slash_before_undo)
+    bpy.app.handlers.undo_post.append(native_history_changed)
+    bpy.app.handlers.redo_post.append(native_history_changed)
+    bpy.app.handlers.load_pre.append(forget_native_history)
     bpy.app.handlers.load_pre.append(clear_slash_session)
     keyconfig = bpy.context.window_manager.keyconfigs.addon
     if keyconfig:
@@ -3588,24 +4072,31 @@ def register():
     )
     if not bpy.app.background:
         _preview_handle = bpy.types.SpaceView3D.draw_handler_add(draw_uv_preview, (), "WINDOW", "POST_PIXEL")
+        _arc_handle = bpy.types.SpaceView3D.draw_handler_add(draw_arc_highlight, (), "WINDOW", "POST_PIXEL")
         _seam_handle = bpy.types.SpaceView3D.draw_handler_add(draw_uv_seams, (), "WINDOW", "POST_VIEW")
         bpy.app.timers.register(refresh_live_curves, persistent=True)
 
 
 def unregister():
-    global _preview_handle, _seam_handle, _update_job
+    global _preview_handle, _seam_handle, _arc_handle, _update_job
     if _update_job is not None:
         if bpy.app.timers.is_registered(finish_uvfx_update):
             bpy.app.timers.unregister(finish_uvfx_update)
         _update_job = None
-    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre):
-        if clear_slash_session in handlers:
-            handlers.remove(clear_slash_session)
+    bpy.app.handlers.load_pre.remove(clear_slash_session)
+    bpy.app.handlers.undo_pre.remove(slash_before_undo)
+    bpy.app.handlers.undo_post.remove(native_history_changed)
+    bpy.app.handlers.redo_post.remove(native_history_changed)
+    bpy.app.handlers.load_pre.remove(forget_native_history)
+    forget_native_history()
     clear_slash_session()
     del bpy.types.WindowManager.uvfx_slash_preview
     for keymap, item in _uvfx_transform_keys:
         keymap.keymap_items.remove(item)
     _uvfx_transform_keys.clear()
+    if _arc_handle is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_arc_handle, "WINDOW")
+        _arc_handle = None
     if _seam_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_seam_handle, "WINDOW")
         _seam_handle = None
