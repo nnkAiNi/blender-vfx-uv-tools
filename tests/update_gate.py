@@ -1,4 +1,4 @@
-# Run in a disposable Blender 5.3 process with --background --factory-startup --python.
+# Run in a disposable Blender 4.5/5.3 process with --background --factory-startup --python.
 # Require PASS on stdout.
 import bpy
 import queue

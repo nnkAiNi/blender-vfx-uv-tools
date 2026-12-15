@@ -1,8 +1,8 @@
 bl_info = {
     "name": "UV Effects Modifier",
     "author": "nnk",
-    "version": (0, 4, 58),
-    "blender": (5, 3, 0),
+    "version": (0, 4, 59),
+    "blender": (4, 5, 0),
     "location": "Object > UV Effects",
     "category": "Object",
 }
@@ -212,9 +212,34 @@ def active_effect(context):
     return obj.modifiers.active if obj.modifiers.active in effects else next(reversed(effects), None)
 
 
-def parameter(modifier, name):
-    socket = next(item for item in modifier.node_group.interface.items_tree if item.name == name)
-    return getattr(modifier.properties.inputs, socket.identifier)
+def parameter_socket(modifier, name):
+    return next(item for item in modifier.node_group.interface.items_tree if item.name == name)
+
+
+def parameter_get(modifier, name):
+    socket = parameter_socket(modifier, name)
+    if hasattr(modifier, "properties"):
+        return getattr(modifier.properties.inputs, socket.identifier).value
+    return modifier.get(socket.identifier, socket.default_value)
+
+
+def parameter_set(modifier, name, value):
+    socket = parameter_socket(modifier, name)
+    if hasattr(modifier, "properties"):
+        getattr(modifier.properties.inputs, socket.identifier).value = value
+    else:
+        modifier[socket.identifier] = value
+        # Plain ID-property edits in Blender 4.5 do not tag the owner; the UI does it via RNA.
+        owner = getattr(modifier, "id_data", None)
+        if owner is not None and hasattr(owner, "update_tag"):
+            owner.update_tag()
+
+
+def parameter_path(modifier, name):
+    socket = parameter_socket(modifier, name)
+    if hasattr(modifier, "properties"):
+        return getattr(modifier.properties.inputs, socket.identifier), "value"
+    return modifier, f'["{socket.identifier}"]'
 
 
 def uv_edges(mesh, name):
@@ -271,8 +296,8 @@ def preview_layout(points, width, height):
 def preview_uv_data(context, modifier, obj=None):
     obj = obj if obj is not None else context.object
     mesh = obj.evaluated_get(context.evaluated_depsgraph_get()).data
-    source = parameter(modifier, "Source UV").value
-    target = parameter(modifier, "Output UV").value
+    source = parameter_get(modifier, "Source UV")
+    target = parameter_get(modifier, "Output UV")
     if context.mode == "EDIT_MESH" and not (modifier.show_viewport and modifier.show_in_editmode
                                             and mesh.uv_layers.get(target)):
         source = target = obj.data.uv_layers.active.name if obj.data.uv_layers.active else ""
@@ -495,8 +520,8 @@ class OBJECT_OT_uv_effects_reset(bpy.types.Operator):
         modifier = active_effect(context)
         if not modifier:
             return {"CANCELLED"}
-        parameter(modifier, "Remap Strength").value = 1.0
-        parameter(modifier, "Soft Offset").value = 0.0
+        parameter_set(modifier, "Remap Strength", 1.0)
+        parameter_set(modifier, "Soft Offset", 0.0)
         for node in modifier.node_group.nodes:
             if node.bl_idname == "ShaderNodeFloatCurve":
                 curve = node.mapping.curves[0]
@@ -622,9 +647,9 @@ def update_displacement(settings, context):
     nodes = tree.nodes
     nodes["Height Image"].inputs["Image"].default_value = settings.uvfx_height
     nodes["Height Tiling"].inputs[1].default_value = (*settings.uvfx_height_tiling, 1.0)
-    nodes["Height UV"].inputs["Name"].default_value = parameter(
+    nodes["Height UV"].inputs["Name"].default_value = parameter_get(
         effect, "Source UV" if settings.uvfx_vertex_source else "Output UV"
-    ).value
+    )
     nodes["Height Strength"].inputs[1].default_value = settings.uvfx_height_strength
     direction = nodes["Height Direction"].inputs[0]
     for link in list(direction.links):
@@ -692,35 +717,125 @@ def restore_glow_viewports():
     _glow_viewports.clear()
 
 
+_glow_preview_links = {}
+
+
+def scene_compositor_tree(scene):
+    if hasattr(scene, "compositing_node_group"):
+        return scene.compositing_node_group
+    return scene.node_tree if scene.use_nodes else None
+
+
+def remove_legacy_glow_preview(scene, tree):
+    glare = tree.nodes.get("UVFX Glow")
+    composite = next((node for node in tree.nodes if node.bl_idname == "CompositorNodeComposite"), None)
+    saved = _glow_preview_links.pop(scene.as_pointer(), None)
+    if composite is not None:
+        for link in list(composite.inputs["Image"].links):
+            tree.links.remove(link)
+    if glare is not None:
+        for link in list(glare.inputs["Image"].links):
+            tree.links.remove(link)
+        for link in list(glare.outputs["Image"].links):
+            tree.links.remove(link)
+        tree.nodes.remove(glare)
+    if composite is not None:
+        restored = False
+        for node_name, socket_name in saved or ():
+            node = tree.nodes.get(node_name)
+            if node is not None and socket_name in node.outputs:
+                tree.links.new(node.outputs[socket_name], composite.inputs["Image"])
+                restored = True
+        if not restored:
+            layers = next((node for node in tree.nodes if node.bl_idname == "CompositorNodeRLayers"), None)
+            if layers is not None:
+                tree.links.new(layers.outputs["Image"], composite.inputs["Image"])
+    if tree.get("uvfx_glow_preview"):
+        del tree["uvfx_glow_preview"]
+    scene.use_nodes = False
+
+
 def update_glow(settings, context):
     scene = context.scene
-    tree = scene.compositing_node_group
-    owned = tree and tree.get("uvfx_glow_preview")
-    if not settings.uvfx_glow:
-        if owned:
-            scene.compositing_node_group = None
-            if tree.users == 0:
-                bpy.data.node_groups.remove(tree)
-        restore_glow_viewports()
-        return
-    if tree and not owned:
-        return
-    if not tree:
-        tree = bpy.data.node_groups.new("UVFX Glow Preview", "CompositorNodeTree")
-        tree["uvfx_glow_preview"] = True
-        tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
-        layers = tree.nodes.new("CompositorNodeRLayers")
-        glare = tree.nodes.new("CompositorNodeGlare")
-        glare.name = "UVFX Glow"
-        glare.inputs["Type"].default_value = "Fog Glow"
-        output = tree.nodes.new("NodeGroupOutput")
-        tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
-        tree.links.new(glare.outputs["Image"], output.inputs["Image"])
-        scene.compositing_node_group = tree
-    glare = tree.nodes["UVFX Glow"]
-    glare.inputs["Threshold"].default_value = settings.uvfx_glow_threshold
-    glare.inputs["Strength"].default_value = settings.uvfx_glow_strength
-    glare.inputs["Tint"].default_value = (*settings.uvfx_glow_color, 1.0)
+    if hasattr(scene, "compositing_node_group"):
+        tree = scene.compositing_node_group
+        owned = tree and tree.get("uvfx_glow_preview")
+        if not settings.uvfx_glow:
+            if owned:
+                scene.compositing_node_group = None
+                if tree.users == 0:
+                    bpy.data.node_groups.remove(tree)
+            restore_glow_viewports()
+            return
+        if tree and not owned:
+            return
+        if not tree:
+            tree = bpy.data.node_groups.new("UVFX Glow Preview", "CompositorNodeTree")
+            tree["uvfx_glow_preview"] = True
+            tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+            layers = tree.nodes.new("CompositorNodeRLayers")
+            glare = tree.nodes.new("CompositorNodeGlare")
+            glare.name = "UVFX Glow"
+            glare.inputs["Type"].default_value = "Fog Glow"
+            output = tree.nodes.new("NodeGroupOutput")
+            tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
+            tree.links.new(glare.outputs["Image"], output.inputs["Image"])
+            scene.compositing_node_group = tree
+        glare = tree.nodes["UVFX Glow"]
+        glare.inputs["Threshold"].default_value = settings.uvfx_glow_threshold
+        glare.inputs["Strength"].default_value = settings.uvfx_glow_strength
+        glare.inputs["Tint"].default_value = (*settings.uvfx_glow_color, 1.0)
+    else:
+        # Blender 4.5 LTS uses scene.use_nodes / scene.node_tree and a Composite output node.
+        tree = scene.node_tree if scene.use_nodes else None
+        owned = bool(tree and tree.get("uvfx_glow_preview"))
+        if not settings.uvfx_glow:
+            if owned:
+                remove_legacy_glow_preview(scene, tree)
+            restore_glow_viewports()
+            return
+        if tree and not owned:
+            return
+        if not tree:
+            scene.use_nodes = True
+            tree = scene.node_tree
+            if tree is None:
+                return
+        if tree.get("uvfx_glow_preview"):
+            glare = tree.nodes.get("UVFX Glow")
+            if glare is None:
+                return
+        else:
+            tree["uvfx_glow_preview"] = True
+            composite = next((node for node in tree.nodes if node.bl_idname == "CompositorNodeComposite"), None)
+            if composite is None:
+                composite = tree.nodes.new("CompositorNodeComposite")
+                composite.name = "Composite"
+            existing = list(composite.inputs["Image"].links)
+            _glow_preview_links[scene.as_pointer()] = [
+                (link.from_node.name, link.from_socket.name) for link in existing
+            ]
+            sources = [link.from_socket for link in existing]
+            for link in existing:
+                tree.links.remove(link)
+            glare = tree.nodes.new("CompositorNodeGlare")
+            glare.name = "UVFX Glow"
+            glare.location = (composite.location.x - 240.0, composite.location.y)
+            if "Type" in glare.inputs:
+                glare.inputs["Type"].default_value = "Fog Glow"
+            elif hasattr(glare, "glare_type"):
+                glare.glare_type = "FOG_GLOW"
+            if not sources:
+                layers = next((node for node in tree.nodes if node.bl_idname == "CompositorNodeRLayers"), None)
+                if layers is not None:
+                    sources = [layers.outputs["Image"]]
+            for source in sources:
+                tree.links.new(source, glare.inputs["Image"])
+            tree.links.new(glare.outputs["Image"], composite.inputs["Image"])
+        glare.inputs["Threshold"].default_value = settings.uvfx_glow_threshold
+        glare.inputs["Strength"].default_value = settings.uvfx_glow_strength
+        if "Tint" in glare.inputs:
+            glare.inputs["Tint"].default_value = (*settings.uvfx_glow_color, 1.0)
     if context.area and context.area.type == "VIEW_3D":
         shading = context.space_data.shading
         space = context.space_data
@@ -864,7 +979,7 @@ def update_preview_image(settings, context):
     uv_node = next((node for node in material.node_tree.nodes if node.type == "UVMAP"), None)
     mode = preview.get("uv_effects_preview_mode")
     if mode not in {"SOURCE", "OUTPUT"}:
-        mode = "OUTPUT" if uv_node and uv_node.uv_map == parameter(modifier, "Output UV").value else "SOURCE"
+        mode = "OUTPUT" if uv_node and uv_node.uv_map == parameter_get(modifier, "Output UV") else "SOURCE"
     bpy.ops.object.uv_effects_texture(mode=mode)
 
 
@@ -888,7 +1003,7 @@ class OBJECT_OT_uv_effects_texture(bpy.types.Operator):
             if not image:
                 self.report({"WARNING"}, "请先选择一张预览贴图")
                 return {"CANCELLED"}
-            uv_name = parameter(modifier, "Source UV" if self.mode == "SOURCE" else "Output UV").value
+            uv_name = parameter_get(modifier, "Source UV" if self.mode == "SOURCE" else "Output UV")
             mesh = context.object.evaluated_get(context.evaluated_depsgraph_get()).data
             if not mesh.uv_layers.get(uv_name):
                 self.report({"WARNING"}, "找不到预览所需的 UV 图层")
@@ -960,6 +1075,13 @@ class OBJECT_OT_uv_effects_rotate(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def ui_panel(layout, key, default_closed=True):
+    if hasattr(layout, "panel"):
+        return layout.panel(key, default_closed=default_closed)
+    box = layout.box()
+    return box, box
+
+
 class VIEW3D_PT_uv_effects(bpy.types.Panel):
     bl_label = "UV 编辑"
     bl_order = 20
@@ -983,9 +1105,10 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
                 channels.label(text="环片周向跨 0–1 时，Clamp 会拉伸边缘", icon="INFO")
         channels.label(text=modifier.name, icon="MOD_UVPROJECT")
         maps = channels.row()
-        maps.prop_search(parameter(modifier, "Source UV"), "value",
-                         context.object.data, "uv_layers", text="输入")
-        maps.prop(parameter(modifier, "Output UV"), "value", text="输出")
+        owner, path = parameter_path(modifier, "Source UV")
+        maps.prop_search(owner, path, context.object.data, "uv_layers", text="输入")
+        owner, path = parameter_path(modifier, "Output UV")
+        maps.prop(owner, path, text="输出")
         route = uv_curve_route(modifier.node_group)
         if route is not None:
             axes = channels.row(align=True)
@@ -997,7 +1120,7 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
         image_toggle = comparison.row(align=True)
         image_toggle.enabled = context.window_manager.uv_effects_preview
         image_toggle.prop(context.window_manager, "uv_effects_uv_texture", text="显示贴图")
-        if parameter(modifier, "Source UV").value == parameter(modifier, "Output UV").value:
+        if parameter_get(modifier, "Source UV") == parameter_get(modifier, "Output UV"):
             channels.label(text="输入和输出同名，将覆盖计算结果", icon="ERROR")
         texture = layout.box()
         texture.label(text="模型贴图预览", icon="IMAGE_DATA")
@@ -1025,7 +1148,7 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
             if not mode:
                 material = preview.inputs["Material"].default_value
                 uv_node = next((node for node in material.node_tree.nodes if node.type == "UVMAP"), None) if material and material.node_tree else None
-                mode = "OUTPUT" if uv_node and uv_node.uv_map == parameter(modifier, "Output UV").value else "SOURCE"
+                mode = "OUTPUT" if uv_node and uv_node.uv_map == parameter_get(modifier, "Output UV") else "SOURCE"
         controls = texture.row(align=True)
         controls.enabled = context.mode == "OBJECT"
         for choice, label in (("OUTPUT", "结果 UV"), ("SOURCE", "原始 UV"), ("OFF", "原材质")):
@@ -1044,7 +1167,7 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
         layout.label(text="效果预览")
         settings = context.window_manager
 
-        header, body = layout.panel("uvfx_displacement", default_closed=True)
+        header, body = ui_panel(layout, "uvfx_displacement", default_closed=True)
         header.prop(settings, "uvfx_displace")
         if body is not None:
             fields = body.column(align=True)
@@ -1057,7 +1180,7 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
             fields.prop(settings, "uvfx_height_strength")
             fields.prop(settings, "uvfx_direction")
             fields.prop(settings, "uvfx_vertex_source")
-        header, body = layout.panel("uvfx_distortion", default_closed=True)
+        header, body = ui_panel(layout, "uvfx_distortion", default_closed=True)
         header.prop(settings, "uvfx_distort")
         if body is not None:
             fields = body.column(align=True)
@@ -1068,8 +1191,8 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
             tiling.prop(settings, "uvfx_flow_tiling", index=0, text="X")
             tiling.prop(settings, "uvfx_flow_tiling", index=1, text="Y")
             fields.prop(settings, "uvfx_flow_strength")
-        header, body = layout.panel("uvfx_bloom", default_closed=True)
-        compositor = context.scene.compositing_node_group
+        header, body = ui_panel(layout, "uvfx_bloom", default_closed=True)
+        compositor = scene_compositor_tree(context.scene)
         if compositor and not compositor.get("uvfx_glow_preview"):
             header.label(text="辉光")
             if body is not None:
@@ -1087,11 +1210,12 @@ class VIEW3D_PT_uv_effects(bpy.types.Panel):
             ("拉伸 / 挤压", "Remap Strength", "Stretch / Squeeze"),
             ("软偏移", "Soft Offset", "Soft Offset Falloff"),
         ):
-            header, section = layout.panel(name, default_closed=True)
+            header, section = ui_panel(layout, name, default_closed=True)
             header.label(text=title)
             if section is None:
                 continue
-            section.prop(parameter(modifier, name), "value", text="强度")
+            owner, path = parameter_path(modifier, name)
+            section.prop(owner, path, text="强度")
             curve = next(node for node in modifier.node_group.nodes if node.label == label)
             section.template_curve_mapping(curve, "mapping")
         layout.operator(OBJECT_OT_uv_effects_reset.bl_idname, text="重置曲线与强度")
@@ -1254,7 +1378,7 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
         mesh.from_pydata(vertices, [], faces)
         previous = obj.data if obj else None
         effect = active_effect(context) if obj else None
-        source = parameter(effect, "Source UV").value if effect else (
+        source = parameter_get(effect, "Source UV") if effect else (
             previous.uv_layers.active.name if previous and previous.uv_layers.active else "UVMap"
         )
         layer = mesh.uv_layers.new(name=source or "UVMap")
@@ -1319,6 +1443,26 @@ def uv_seam_edges(mesh, name):
     return [mesh.vertices[vertex].co for index in seams for vertex in mesh.edges[index].vertices]
 
 
+def draw_colored_lines(points, width, color, viewport):
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+
+    if bpy.app.version >= (5, 0, 0):
+        shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+        batch = batch_for_shader(shader, "LINES", {"pos": points})
+        shader.bind()
+        shader.uniform_float("viewportSize", viewport)
+        shader.uniform_float("lineWidth", width)
+        shader.uniform_float("color", color)
+    else:
+        shader = gpu.shader.from_builtin("POLYLINE_FLAT_COLOR")
+        batch = batch_for_shader(shader, "LINES", {"pos": points, "color": [color] * len(points)})
+        shader.bind()
+        shader.uniform_float("viewportSize", viewport)
+        shader.uniform_float("lineWidth", width)
+    batch.draw(shader)
+
+
 def draw_uv_seams():
     context = bpy.context
     if not context.window_manager.uvfx_seams or context.mode != "OBJECT":
@@ -1328,19 +1472,11 @@ def draw_uv_seams():
         return
     obj = context.object
     mesh = obj.evaluated_get(context.evaluated_depsgraph_get()).data
-    points = uv_seam_edges(mesh, parameter(effect, "Source UV").value)
+    points = uv_seam_edges(mesh, parameter_get(effect, "Source UV"))
     if not points:
         return
-    import gpu
-    from gpu_extras.batch import batch_for_shader
-
-    shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
-    batch = batch_for_shader(shader, "LINES", {"pos": [obj.matrix_world @ point for point in points]})
-    shader.bind()
-    shader.uniform_float("viewportSize", (context.region.width, context.region.height))
-    shader.uniform_float("lineWidth", 3.0)
-    shader.uniform_float("color", (1.0, 0.22, 0.68, 1.0))
-    batch.draw(shader)
+    draw_colored_lines([obj.matrix_world @ point for point in points], 3.0,
+                       (1.0, 0.22, 0.68, 1.0), (context.region.width, context.region.height))
 
 
 _SLASH_FIELDS = ("style", "arc_custom", "arc_offsets", "arc_path", "radius", "arc", "length", "rise", "segments", "rows",
@@ -1744,7 +1880,8 @@ def update_gather_atlas(mesh, uv_name, settings, groups):
         old_rectangles = [(o.vector.x, o.vector.y, s.vector.x, s.vector.y) for o, s in zip(origin.data, size.data)]
         transform_gather_atlas(mesh, old_layer, old_rectangles, old_axis, unpack=True)
     if not settings.gather_atlas:
-        for attr in (origin, size):
+        for attr_name in (_GATHER_ATLAS_ORIGIN, _GATHER_ATLAS_SIZE):
+            attr = mesh.attributes.get(attr_name)
             if attr is not None:
                 mesh.attributes.remove(attr)
         if old_name:
@@ -1755,8 +1892,10 @@ def update_gather_atlas(mesh, uv_name, settings, groups):
                 if name in mesh:
                     del mesh[name]
         return
-    origin = origin if origin is not None else mesh.attributes.new(_GATHER_ATLAS_ORIGIN, "FLOAT_VECTOR", "FACE")
-    size = size if size is not None else mesh.attributes.new(_GATHER_ATLAS_SIZE, "FLOAT_VECTOR", "FACE")
+    if origin is None:
+        mesh.attributes.new(_GATHER_ATLAS_ORIGIN, "FLOAT_VECTOR", "FACE")
+    if size is None:
+        mesh.attributes.new(_GATHER_ATLAS_SIZE, "FLOAT_VECTOR", "FACE")
     if old_name == uv_name and same_seed and same_spread and same_groups and old_rectangles is not None:
         faces_per_group = len(groups) // settings.gather_count
         layout = old_rectangles[::faces_per_group]
@@ -1776,6 +1915,9 @@ def update_gather_atlas(mesh, uv_name, settings, groups):
         layout = [(y, x, h, w) for x, y, w, h in layout]
     rectangles = [layout[group] for group in groups]
     transform_gather_atlas(mesh, mesh.uv_layers[uv_name], rectangles, axis)
+    # Adding attributes can invalidate previously fetched attribute pointers in Blender 4.5.
+    origin = mesh.attributes.get(_GATHER_ATLAS_ORIGIN)
+    size = mesh.attributes.get(_GATHER_ATLAS_SIZE)
     origin.data.foreach_set("vector", [value for x, y, _, _ in rectangles for value in (x, y, 0)])
     axis_value = 2 if axis == "U" else 1
     size.data.foreach_set("vector", [value for _, _, w, h in rectangles for value in (w, h, axis_value)])
@@ -1917,6 +2059,7 @@ def write_gather_groups(mesh, settings, uv_name):
     old_uv = mesh.uv_layers.get(baked_name) if baked_name else None
     new_uv = mesh.uv_layers.get(uv_name) if settings.gather_bake_phase and not settings.gather_atlas else None
     if old_uv is not None:
+        phase = mesh.attributes.get("UVFX Flow Phase")
         old_phases = [item.value for item in phase.data]
         if old_uv == new_uv:
             offset_gather_uv(mesh, new_uv, [new - old for new, old in zip(face_phases, old_phases)])
@@ -1929,6 +2072,8 @@ def write_gather_groups(mesh, settings, uv_name):
         mesh[_GATHER_BAKED_UV] = new_uv.name
     elif baked_name:
         del mesh[_GATHER_BAKED_UV]
+    ids = mesh.attributes.get("UVFX Group ID")
+    phase = mesh.attributes.get("UVFX Flow Phase")
     ids.data.foreach_set("value", groups)
     phase.data.foreach_set("value", face_phases)
 
@@ -2168,7 +2313,7 @@ def save_gather_material(context, obj, material, speed, playing):
     bpy.ops.object.uv_effects_texture("EXEC_DEFAULT", mode="OFF")
     modifier = active_effect(context)
     if modifier and material.get("uvfx_gather_atlas_axis"):
-        material.node_tree.nodes["UVFX Gather UV"].uv_map = parameter(modifier, "Output UV").value
+        material.node_tree.nodes["UVFX Gather UV"].uv_map = parameter_get(modifier, "Output UV")
 
 
 def update_gather_image(settings, context):
@@ -2229,7 +2374,7 @@ def slash_preview_source(obj, mesh):
     if obj and mesh:
         modifier = next((item for item in obj.modifiers if is_uv_effect(item)), None)
         if modifier:
-            name = parameter(modifier, "Source UV").value
+            name = parameter_get(modifier, "Source UV")
             if mesh.uv_layers.get(name):
                 return name
     return OBJECT_OT_uvfx_slash.source_name(mesh)
@@ -2547,14 +2692,9 @@ def draw_arc_highlight():
                 lines.extend((a, b))
     if not lines:
         return
-    shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
-    batch = batch_for_shader(shader, "LINES", {"pos": lines})
-    shader.bind()
-    shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
+    viewport = gpu.state.viewport_get()[2:]
     for width, color in ((4.5, (0.01, 0.06, 0.09, 1)), (2.5, (0.04, 0.92, 1, 1))):
-        shader.uniform_float("lineWidth", width * scale)
-        shader.uniform_float("color", color)
-        batch.draw(shader)
+        draw_colored_lines(lines, width * scale, color, viewport)
 
 
 def read_native_arc(curve, radius):
@@ -2970,7 +3110,7 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
             if not same_topology:
                 effect = active_effect(context)
                 if effect:
-                    parameter(effect, "Source UV").value = mesh.uv_layers.active.name
+                    parameter_set(effect, "Source UV", mesh.uv_layers.active.name)
         else:
             obj = bpy.data.objects.new(mesh.name, mesh)
             context.collection.objects.link(obj)
@@ -3262,9 +3402,9 @@ def refresh_face_uv(context, mesh, name):
     bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
     modifier = active_effect(context)
     if modifier:
-        target = parameter(modifier, "Output UV").value
+        target = parameter_get(modifier, "Output UV")
         if target != name:
-            parameter(modifier, "Source UV").value = name
+            parameter_set(modifier, "Source UV", name)
         modifier.show_in_editmode = True
     context.edit_object.update_tag()
     if context.screen:
@@ -4124,11 +4264,17 @@ def unregister():
     del bpy.types.WindowManager.uvfx_seams
     restore_glow_viewports()
     for scene in bpy.data.scenes:
-        tree = scene.compositing_node_group
-        if tree and tree.get("uvfx_glow_preview"):
-            scene.compositing_node_group = None
-            if tree.users == 0:
-                bpy.data.node_groups.remove(tree)
+        if hasattr(scene, "compositing_node_group"):
+            tree = scene.compositing_node_group
+            if tree and tree.get("uvfx_glow_preview"):
+                scene.compositing_node_group = None
+                if tree.users == 0:
+                    bpy.data.node_groups.remove(tree)
+        else:
+            tree = scene.node_tree
+            if tree and tree.get("uvfx_glow_preview"):
+                remove_legacy_glow_preview(scene, tree)
+    _glow_preview_links.clear()
     if bpy.app.timers.is_registered(refresh_live_curves):
         bpy.app.timers.unregister(refresh_live_curves)
     _curve_states.clear()

@@ -1,4 +1,4 @@
-# Run in a disposable Blender 5.3 process with --factory-startup --enable-event-simulate --python.
+# Run in a disposable Blender 4.5/5.3 process with --factory-startup --enable-event-simulate --python.
 # Require PASS on stdout. The interactive cases quit Blender.
 import bpy,sys,os,traceback
 sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
