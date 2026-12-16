@@ -1,12 +1,13 @@
 bl_info = {
     "name": "UV Effects Modifier",
     "author": "nnk",
-    "version": (0, 4, 60),
+    "version": (0, 4, 61),
     "blender": (4, 5, 0),
     "location": "Object > UV Effects",
     "category": "Object",
 }
 
+from functools import lru_cache
 import json
 import math
 
@@ -548,6 +549,8 @@ def curve_state(tree):
 
 
 def refresh_live_curves():
+    if _slash_session:
+        sync_width_editor(bpy.context.window_manager.uvfx_slash_preview)
     current = {}
     for window in bpy.context.window_manager.windows:
         with bpy.context.temp_override(window=window):
@@ -1506,6 +1509,7 @@ def draw_uv_seams():
 
 
 _SLASH_FIELDS = ("style", "arc_custom", "arc_offsets", "arc_path", "radius", "arc", "length", "rise", "segments", "rows",
+                 "width_mode", "width_scale", "width_data",
                  "head_width", "middle_width", "tail_width", "thickness", "jaggedness", "seed",
                  "detail_seed", "main_bends", "lock_main", "height", "base_radius", "waist_radius",
                  "top_radius", "turns", "funnel_twist", "ribbon_width", "ribbon_tilt", "ribbon_cross",
@@ -1647,10 +1651,66 @@ def spline_stations(settings):
         yield center, side, i / settings.segments
 
 
+_WIDTH_MODES = (("LINEAR", "线性", "分段直线"), ("SMOOTH", "平滑", "中点平滑过渡"),
+                ("CUSTOM", "自定义", "横轴从头到尾，纵轴为最大宽度的比例"))
+
+
+def width_editor():
+    try:
+        return _slash_session["width_tree"].nodes[0]
+    except (KeyError, ReferenceError, IndexError):
+        return None
+
+
+def sync_width_editor(s):
+    if s.width_mode != "CUSTOM" or s.style in _TORNADO_STYLES or s.style == "GATHER":
+        return
+    node = width_editor()
+    if node is None:
+        tree = bpy.data.node_groups.new(".UVFX Width Preview", "ShaderNodeTree")
+        _slash_session["width_tree"] = tree
+        node = tree.nodes.new("ShaderNodeFloatCurve")
+        node.mapping.initialize()
+        points = node.mapping.curves[0].points
+        if s.width_data:
+            saved = json.loads(s.width_data)["points"]
+        else:
+            widths = (s.head_width, s.middle_width, s.tail_width)
+            s.width_scale = max(widths)
+            saved = [(i / 2, w / s.width_scale, "AUTO") for i, w in enumerate(widths)]
+        for point, (x, y, kind) in zip((points[0], points[-1]), (saved[0], saved[-1])):
+            point.location = (x, y)
+            point.handle_type = kind
+        for x, y, kind in saved[1:-1]:
+            points.new(x, y).handle_type = kind
+        _slash_session.pop("width_state", None)
+    mapping = node.mapping
+    curve = mapping.curves[0]
+    state = [(p.location.x, p.location.y, p.handle_type) for p in curve.points]
+    if state != _slash_session.get("width_state"):
+        mapping.update()
+        samples = [round(min(1, max(0, mapping.evaluate(curve, i / 256))), 6) for i in range(257)]
+        _slash_session["width_state"] = state
+        s.width_data = json.dumps(dict(points=state, samples=samples))
+
+
+@lru_cache(maxsize=8)
+def width_samples(data):
+    return json.loads(data)["samples"]
+
+
 def slash_width(settings, progress):
-    if progress < 0.5:
-        return settings.head_width + (settings.middle_width - settings.head_width) * 2 * progress
-    return settings.middle_width + (settings.tail_width - settings.middle_width) * (2 * progress - 1)
+    if settings.width_mode == "CUSTOM" and settings.width_data:
+        samples = width_samples(settings.width_data)
+        x = min(1, max(0, progress)) * 256
+        i = min(int(x), 255)
+        value = samples[i] + (samples[i + 1] - samples[i]) * (x - i)
+        return max(0.001, settings.width_scale * value)
+    end = settings.head_width if progress < 0.5 else settings.tail_width
+    distance = abs(2 * progress - 1)
+    if settings.width_mode != "LINEAR":
+        distance *= distance
+    return settings.middle_width + (end - settings.middle_width) * distance
 
 
 def slash_stations(settings):
@@ -2514,11 +2574,20 @@ def slash_invalid_width(settings):
         limit = 2 * settings.radius
     else:
         limit = min(settings.length / (2 if settings.style == "STEP" else 1), settings.rise)
+    if settings.width_mode == "CUSTOM" and settings.width_data:
+        return settings.width_scale * max(width_samples(settings.width_data)) >= limit
     return max(settings.head_width, settings.middle_width, settings.tail_width) >= limit
 
 
 def clear_slash_session(*args):
     close_native_arc()
+    tree = _slash_session.pop("width_tree", None)
+    if tree is not None:
+        try:
+            if not tree.users:
+                bpy.data.node_groups.remove(tree)
+        except ReferenceError:
+            pass
     if bpy.app.timers.is_registered(flush_slash_preview):
         bpy.app.timers.unregister(flush_slash_preview)
     if bpy.app.timers.is_registered(tick_gather_preview):
@@ -2625,6 +2694,9 @@ class UVFX_PG_slash_preview(bpy.types.PropertyGroup):
     segments: bpy.props.IntProperty(update=update_slash_preview, name="长度分段", default=40, min=3, max=256)
     rows: bpy.props.IntProperty(update=update_slash_preview, name="宽度分段", default=3, min=1, max=32)
     head_width: bpy.props.FloatProperty(update=update_slash_preview, name="头", default=0.50, min=0.001, step=1)
+    width_mode: bpy.props.EnumProperty(name="宽度插值", items=_WIDTH_MODES, default="SMOOTH", update=update_slash_preview)
+    width_scale: bpy.props.FloatProperty(name="最大宽度", default=0.5, min=0.001, step=1, update=update_slash_preview)
+    width_data: bpy.props.StringProperty(options={"HIDDEN"}, update=update_slash_preview)
     middle_width: bpy.props.FloatProperty(update=update_slash_preview, name="中", default=0.32, min=0.001, step=1)
     tail_width: bpy.props.FloatProperty(update=update_slash_preview, name="尾", default=0.025, min=0.001, step=1)
     thickness: bpy.props.FloatProperty(update=update_slash_preview, name="厚度", default=0, min=0, step=1)
@@ -2942,6 +3014,7 @@ class OBJECT_OT_uvfx_slash_finish(bpy.types.Operator):
             self.report({"WARNING"}, "请切回物体模式后确认")
             return {"CANCELLED"}
         settings = context.window_manager.uvfx_slash_preview
+        sync_width_editor(settings)
         if slash_invalid_width(settings):
             self.report({"WARNING"}, "宽度过大：请缩窄或增大路径尺寸")
             return {"CANCELLED"}
@@ -3000,6 +3073,9 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
     segments: bpy.props.IntProperty(name="长度分段", default=40, min=3, max=256)
     rows: bpy.props.IntProperty(name="宽度分段", default=3, min=1, max=32)
     head_width: bpy.props.FloatProperty(name="头", default=0.50, min=0.001, step=1)
+    width_mode: bpy.props.EnumProperty(name="宽度插值", items=_WIDTH_MODES, default="SMOOTH")
+    width_scale: bpy.props.FloatProperty(name="最大宽度", default=0.5, min=0.001, step=1)
+    width_data: bpy.props.StringProperty(options={"HIDDEN"})
     middle_width: bpy.props.FloatProperty(name="中", default=0.32, min=0.001, step=1)
     tail_width: bpy.props.FloatProperty(name="尾", default=0.025, min=0.001, step=1)
     thickness: bpy.props.FloatProperty(name="厚度", default=0, min=0, step=1)
@@ -3053,6 +3129,8 @@ class OBJECT_OT_uvfx_slash(bpy.types.Operator):
             settings.property_unset(field)
             if values and field in values:
                 setattr(settings, field, values[field])
+        if (values and "width_mode" not in values) or (not values and self.style == "LIGHTNING"):
+            settings.width_mode = "LINEAR"
         if values and values["style"] == "GATHER":
             if "gather_direction" not in values:
                 settings.gather_direction = "FORWARD"
@@ -3292,9 +3370,16 @@ def draw_slash_settings(layout, settings):
         row.prop(settings, "rows")
         profile = layout.box()
         profile.label(text="宽度轮廓 · 从头到尾")
-        row = profile.row(align=True)
-        for field in ("head_width", "middle_width", "tail_width"):
-            row.prop(settings, field)
+        profile.row(align=True).prop(settings, "width_mode", expand=True)
+        if settings.width_mode == "CUSTOM":
+            profile.prop(settings, "width_scale")
+            node = width_editor()
+            if node is not None:
+                profile.template_curve_mapping(node, "mapping")
+        else:
+            row = profile.row(align=True)
+            for field in ("head_width", "middle_width", "tail_width"):
+                row.prop(settings, field)
         layout.prop(settings, "ribbon_cross")
         layout.prop(settings, "thickness")
     if slash_invalid_width(settings):
