@@ -1,7 +1,7 @@
 bl_info = {
     "name": "UV Effects Modifier",
     "author": "nnk",
-    "version": (0, 4, 59),
+    "version": (0, 4, 60),
     "blender": (4, 5, 0),
     "location": "Object > UV Effects",
     "category": "Object",
@@ -1245,6 +1245,8 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
 
     edit_existing: bpy.props.BoolProperty(options={"HIDDEN", "SKIP_SAVE"})
     shape: bpy.props.EnumProperty(items=(("RING", "环片", ""), ("STRIP", "条带", "")))
+    ribbon_cross: bpy.props.BoolProperty(name="十字面片", description="沿中心线增加一片垂直面，共用 UV")
+
     def get_length(self):
         return self.get("length_value", 1.0)
 
@@ -1276,6 +1278,7 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
             if not values:
                 self.report({"WARNING"}, "请先选中插件生成的环片或条带")
                 return {"CANCELLED"}
+            self.ribbon_cross = values.get("ribbon_cross", False)
             self.shape = values["shape"]
             self.inner_radius = 0.0
             self.length = values["length"]
@@ -1337,6 +1340,10 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
         ring = self.shape == "RING"
         closed = ring and abs(self.arc - math.tau) < 1e-5
         counts = strip_mesh_counts(self.segments, self.rows, closed, ring and self.inner_radius == 0.0)
+        self.layout.prop(self, "ribbon_cross")
+        if self.ribbon_cross:
+            extra = strip_mesh_counts(self.segments, self.rows, closed)
+            counts = tuple(x + y for x, y in zip(counts, extra))
         draw_uvfx_mesh_stats(self.layout, *counts)
 
     def build_mesh(self, context, obj):
@@ -1375,6 +1382,24 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
                        for index in range(len(vertices)) if index == 0 or index % stride}
             faces = [tuple(indices[index] for index in face) for face in faces]
             vertices = [vertex for index, vertex in enumerate(vertices) if index in indices]
+        second_start = len(vertices)
+        if self.ribbon_cross:
+            columns = self.segments if closed else self.segments + 1
+            middle = (self.inner_radius + self.length) / 2
+            width = self.length - self.inner_radius if ring else self.width
+            for column in range(columns):
+                u = column / self.segments
+                x, y = ((middle * math.cos(self.arc * u), middle * math.sin(self.arc * u))
+                        if ring else ((u - 0.5) * self.length, 0))
+                for row in range(stride):
+                    vertices.append((x, y, width * (row / self.rows - 0.5)))
+            for column in range(self.segments):
+                for row in range(self.rows):
+                    i = second_start + column * stride + row
+                    j = second_start + (column + 1) % columns * stride + row
+                    faces.append((i, j, j + 1, i + 1))
+                    uvs.extend(((column + du) / self.segments, (row + dv) / self.rows)
+                               for du, dv in ((0, 0), (1, 0), (1, 1), (0, 1)))
         mesh.from_pydata(vertices, [], faces)
         previous = obj.data if obj else None
         effect = active_effect(context) if obj else None
@@ -1385,7 +1410,8 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
         layer.uv.foreach_set("vector", [value for coord in uvs for value in coord])
         if closed:
             for edge in mesh.edges:
-                edge.use_seam = all(vertex < stride for vertex in edge.vertices)
+                edge.use_seam = any(all(start <= v < start + stride for v in edge.vertices)
+                                    for start in (0, second_start))
         return mesh
 
     def execute(self, context):
@@ -1418,7 +1444,7 @@ class OBJECT_OT_uvfx_mesh(bpy.types.Operator):
             axis = "V" if self.shape == "RING" else "U"
             add_modifier(obj, mesh.uv_layers.active.name, "UV_Effects", axis)
         obj["uvfx_mesh"] = {field: getattr(self, field) for field in
-                           ("shape", "length", "width", "inner_radius", "arc", "segments", "rows")}
+                           ("shape", "length", "width", "inner_radius", "arc", "segments", "rows", "ribbon_cross")}
         return {"FINISHED"}
 
 
@@ -1727,6 +1753,20 @@ def tornado_geometry(settings):
                 else:
                     coords.extend(((progress_start, across_start), (progress_end, across_start),
                                    (progress_end, across_end), (progress_start, across_end)))
+    if funnel and settings.ribbon_cross:
+        # Horizontal band centered on the waist, with the shell's UV seam.
+        start = len(vertices)
+        waist = settings.waist_radius
+        if along_count % 2:
+            waist += ((settings.base_radius + settings.top_radius) / 2 - waist) / along_count
+        width = min(settings.ribbon_width, waist * 1.998)
+        for along in range(along_count + 1):
+            radius = waist + width * (along / along_count - 0.5)
+            for across in range(stride):
+                angle = math.tau * (across / stride + settings.funnel_twist / 2)
+                vertices.append((radius * math.cos(angle), radius * math.sin(angle), settings.height / 2))
+        faces.extend([tuple(start + i for i in reversed(face)) for face in faces])
+        coords.extend([coords[i + j] for i in range(0, len(coords), 4) for j in (3, 2, 1, 0)])
     return vertices, faces, coords
 
 
@@ -2083,15 +2123,30 @@ def slash_geometry(settings):
         return gather_geometry(settings)
     if settings.style in _TORNADO_STYLES:
         return tornado_geometry(settings)
-    vertices, faces, coords = [], [], []
     stations = list(slash_stations(settings))
+    vertices, faces, coords = slash_sheet(settings, stations)
+    if settings.ribbon_cross:
+        extra, polygons, uv = slash_sheet(settings, stations, cross=True)
+        start = len(vertices)
+        vertices.extend(extra)
+        faces.extend(tuple(start + i for i in face) for face in polygons)
+        coords.extend(uv)
+    return vertices, faces, coords
+
+
+def slash_sheet(settings, stations, cross=False):
+    vertices, faces, coords = [], [], []
     stride = settings.rows + 1
     back = []
     for index, (center, side, progress) in enumerate(stations):
         width = slash_width(settings, progress)
+        if cross:
+            tangent = stations[min(index + 1, settings.segments)][0] - stations[max(index - 1, 0)][0]
+            center = center.to_3d()
+            side = tangent.to_3d().cross(side.to_3d()).normalized()
         if len(center) == 3 and settings.thickness > 0:
             tangent = stations[min(index + 1, settings.segments)][0] - stations[max(index - 1, 0)][0]
-            offset = tangent.cross(side).normalized() * (settings.thickness / 2)
+            offset = tangent.to_3d().cross(side).normalized() * (settings.thickness / 2)
         for row in range(stride):
             point = center + side * (width * (row / settings.rows - 0.5))
             if len(point) == 2:
@@ -2401,13 +2456,14 @@ def rebuild_slash_preview(settings, context):
     previous = preview.data
     if "curve" in _slash_session:
         _native_sessions[_slash_session["curve"].session_uid]["values"] = slash_values(settings)
+    if settings.style != "GATHER":
         # Blender can restore an older object-mode snapshot when undo crosses Tab.
         # Keep its Mesh ID alive for the entire native edit session, even on resize.
         vertices, faces, coords = slash_geometry(settings)
 
         def matches(mesh):
             return (len(mesh.vertices) == len(vertices) and len(mesh.polygons) == len(faces)
-                    and tuple(mesh.polygons[0].vertices) == faces[0])
+                    and all(tuple(poly.vertices) == face for poly, face in zip(mesh.polygons, faces)))
 
         changed = not matches(previous)
         if changed:
@@ -2429,20 +2485,6 @@ def rebuild_slash_preview(settings, context):
             layer.uv.foreach_set("vector", buf)
         previous.update()
         return
-    if settings.style == "LIGHTNING":
-        topology = (settings.segments, settings.rows, settings.thickness > 0)
-        if _slash_session.get("lightning_topology") == topology:
-            vertices, _, coords = slash_geometry(settings)
-            previous.vertices.foreach_set("co", [coordinate for vertex in vertices for coordinate in vertex])
-            if source is None or _slash_session.get("rebuild"):
-                previous.uv_layers.active.uv.foreach_set("vector", [value for uv in coords for value in uv])
-            previous.update()
-            if context.area:
-                context.area.tag_redraw()
-            return
-        _slash_session["lightning_topology"] = topology
-    else:
-        _slash_session.pop("lightning_topology", None)
     uv_name = slash_preview_source(original, source)
     mesh, same_topology = slash_mesh(settings, source, uv_name)
     old_flow = _slash_session.get("gather_material")
@@ -3154,7 +3196,8 @@ def effect_mesh_counts(settings):
         count = settings.gather_count * (2 if settings.ribbon_cross else 1)
         return tuple(value * count for value in strip_mesh_counts(settings.segments, settings.rows))
     if settings.style == "FUNNEL":
-        return strip_mesh_counts(settings.segments, settings.rows, closed=True)
+        counts = strip_mesh_counts(settings.segments, settings.rows, closed=True)
+        return tuple(v * 2 for v in counts) if settings.ribbon_cross else counts
     if settings.style == "HELIX":
         segments = max(settings.segments, math.ceil(settings.turns * 4))
         counts = strip_mesh_counts(segments, settings.rows)
@@ -3162,8 +3205,9 @@ def effect_mesh_counts(settings):
     vertices, polygons, triangles = strip_mesh_counts(settings.segments, settings.rows)
     if settings.thickness > 0:
         wall_faces = 2 * (settings.segments + settings.rows)
-        return 2 * vertices, 2 * polygons + wall_faces, 2 * triangles + 2 * wall_faces
-    return vertices, polygons, triangles
+        vertices, polygons, triangles = 2 * vertices, 2 * polygons + wall_faces, 2 * triangles + 2 * wall_faces
+    counts = vertices, polygons, triangles
+    return tuple(v * 2 for v in counts) if settings.ribbon_cross else counts
 
 
 def draw_slash_settings(layout, settings):
@@ -3186,6 +3230,11 @@ def draw_slash_settings(layout, settings):
             ribbons = layout.row(align=True)
             ribbons.prop(settings, "ribbon_tilt")
             ribbons.prop(settings, "ribbon_cross")
+        else:
+            row = layout.row(align=True)
+            row.prop(settings, "ribbon_cross")
+            if settings.ribbon_cross:
+                row.prop(settings, "ribbon_width", text="腰环宽度")
         profile = layout.box()
         profile.label(text="半径轮廓")
         row = profile.row(align=True)
@@ -3246,6 +3295,7 @@ def draw_slash_settings(layout, settings):
         row = profile.row(align=True)
         for field in ("head_width", "middle_width", "tail_width"):
             row.prop(settings, field)
+        layout.prop(settings, "ribbon_cross")
         layout.prop(settings, "thickness")
     if slash_invalid_width(settings):
         message = "带宽需小于每圈升高量（高度 ÷ 圈数）" if tornado else "宽度过大：请缩窄或增大路径尺寸"
